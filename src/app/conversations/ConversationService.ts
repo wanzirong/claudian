@@ -105,6 +105,11 @@ export class ConversationService {
     }
   }
 
+  /** Unlinks the note a Conversation was started from, then regroups the session list. */
+  async clearLinkedContent(id: string): Promise<void> {
+    if (await this.deps.repository.clearLinkedContentPath(id)) this.notifyConversationListChanged();
+  }
+
   async setConversationArchived(id: string, isArchived: boolean): Promise<void> {
     const changed = isArchived
       ? await this.deps.repository.setArchived(id, true)

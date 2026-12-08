@@ -118,6 +118,8 @@ export interface ChatFeatureHost extends FeatureHost {
   /** Completes generation atomically; null records failure. A changed title takes precedence. */
   completeConversationTitleGeneration(id: string, expectedTitle: string, title: string | null): Promise<void>;
   setLinkedContentPinned(contentPath: string, isPinned: boolean): Promise<void>;
+  /** Unlinks the note a started Conversation was created from; its first turn already carried it. */
+  clearConversationLinkedContent(id: string): Promise<void>;
   /** Sessions held by any chat pane's tabs, including unloaded panes and pending restoration. */
   getWorkspaceConversationIds(): ReadonlySet<string>;
   /**

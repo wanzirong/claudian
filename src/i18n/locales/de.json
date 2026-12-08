@@ -220,7 +220,8 @@
       "missingPath": "Verknüpfter Inhalt: {path}. Inhalt fehlt",
       "noContent": "Kein verknüpfter Inhalt",
       "missingNotice": "Verknüpfter Inhalt fehlt: {path}",
-      "openFailed": "Verknüpfter Inhalt konnte nicht geöffnet werden: {error}"
+      "openFailed": "Verknüpfter Inhalt konnte nicht geöffnet werden: {error}",
+      "removeFailed": "Verknüpfter Inhalt konnte nicht entfernt werden: {error}"
     },
     "selectedContext": {
       "line": "{count} Zeile ausgewählt",

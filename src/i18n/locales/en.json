@@ -220,7 +220,8 @@
       "missingPath": "Linked content: {path}. Missing content",
       "noContent": "No Linked content",
       "missingNotice": "Linked content is missing: {path}",
-      "openFailed": "Failed to open Linked content: {error}"
+      "openFailed": "Failed to open Linked content: {error}",
+      "removeFailed": "Failed to remove Linked content: {error}"
     },
     "selectedContext": {
       "line": "{count} line selected",

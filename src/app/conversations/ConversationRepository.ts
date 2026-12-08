@@ -90,8 +90,8 @@ const IMMUTABLE_CONVERSATION_PATCH_FIELDS = [
   'origin',
 ] as const;
 
-/** Mutable fields plus repository-owned membership, which only dedicated methods write. */
-type ConversationMetadataPatch = ConversationMutablePatch & { projectId?: string };
+/** Mutable fields plus repository-owned membership and Linked content, which only dedicated methods write. */
+type ConversationMetadataPatch = ConversationMutablePatch & { projectId?: string; linkedContentPath?: string };
 
 type MutableLinkedContentConversation = Omit<
   Conversation,
@@ -586,6 +586,13 @@ export class ConversationRepository {
       return safeUpdates;
     }, transcript);
     return listed !== null && !equalPlainData(listed, this.#toMeta(conversation));
+  }
+
+  /** Unlinks a started Conversation's note; its first turn already carried it. Resolves true when cleared. */
+  async clearLinkedContentPath(id: string): Promise<boolean> {
+    if (!this.#getRecord(id)?.linkedContentPath) return false;
+    await this.#mutateMetadata(id, () => ({ linkedContentPath: undefined }));
+    return this.#getRecord(id)?.linkedContentPath === undefined;
   }
 
   /** Resolves true when the archive state changed. */

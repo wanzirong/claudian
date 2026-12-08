@@ -46,6 +46,8 @@ export interface LinkedContentControllerOptions {
   readonly getExcludedTags: () => readonly string[];
   readonly getCachedVaultFiles: () => readonly TFile[];
   readonly getCachedVaultFolders: () => readonly { readonly name: string; readonly path: string }[];
+  /** Clears the started Conversation's persisted association; required to remove it once locked. */
+  readonly clearLockedContent?: () => Promise<void>;
 }
 
 interface DraftCheckpoint {
@@ -136,6 +138,18 @@ export class LinkedContentController {
     this.state = { mode: 'explicit-draft' };
     this.path = path === null ? null : assertLinkedContentPath(path);
     this.publish();
+  }
+
+  /** Removes the current Linked content; a locked Conversation clears its persisted association first. */
+  clearContent(): void {
+    if (this.destroyed) return;
+    if (this.mode !== 'locked') {
+      this.selectExplicit(null);
+      return;
+    }
+    const clear = this.options.clearLockedContent;
+    if (this.path === null || !clear) return;
+    void this.#clearLockedContent(clear);
   }
 
   handleActiveFileChanged(file: TFile | null, isActiveOwner: boolean): void {
@@ -253,7 +267,7 @@ export class LinkedContentController {
     this.chip = new LinkedContentChip(infoRow, () => {
       void this.activateCurrentContent();
     }, () => {
-      this.selectExplicit(null);
+      this.clearContent();
     });
     this.#renderChip();
   }
@@ -290,6 +304,24 @@ export class LinkedContentController {
     this.destroyed = true;
     this.unmountWelcome();
     this.unmountInfoRow();
+  }
+
+  async #clearLockedContent(clear: () => Promise<void>): Promise<void> {
+    try {
+      await clear();
+    } catch (error) {
+      if (!this.destroyed) {
+        new Notice(
+          t('chat.linkedContent.removeFailed', {
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      }
+      return;
+    }
+    if (this.destroyed) return;
+    this.path = null;
+    this.publish();
   }
 
   #requireSubmission(token: LinkedContentSubmissionToken): ActiveSubmission {
@@ -381,7 +413,9 @@ export class LinkedContentController {
   }
 
   #renderChip(presentation = this.#derivePresentation(this.path)): void {
-    const removable = this.mode === 'auto-draft' || this.mode === 'explicit-draft';
+    // Locked content is removable through its owner; only an in-flight submission is fixed.
+    const removable = this.mode !== 'submitting'
+      && (this.mode !== 'locked' || this.options.clearLockedContent !== undefined);
     this.chip?.render(presentation, removable);
   }
 

@@ -220,7 +220,8 @@
       "missingPath": "リンクされたコンテンツ：{path}。コンテンツが見つかりません",
       "noContent": "リンクされたコンテンツなし",
       "missingNotice": "リンクされたコンテンツが見つかりません：{path}",
-      "openFailed": "リンクされたコンテンツを開けませんでした：{error}"
+      "openFailed": "リンクされたコンテンツを開けませんでした：{error}",
+      "removeFailed": "リンクされたコンテンツを解除できませんでした：{error}"
     },
     "selectedContext": {
       "line": "{count} 行を選択",

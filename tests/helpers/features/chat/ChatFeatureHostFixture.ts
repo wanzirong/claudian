@@ -36,6 +36,7 @@ Promise<ChatFeatureHost & { settings: ClaudianSettings }> {
     renameConversation: unconfiguredCapability,
     completeConversationTitleGeneration: unconfiguredCapability,
     setLinkedContentPinned: unconfiguredCapability,
+    clearConversationLinkedContent: unconfiguredCapability,
     getWorkspaceConversationIds: () => new Set(),
     updateConversation: unconfiguredCapability,
     getConversationById: async () => null,

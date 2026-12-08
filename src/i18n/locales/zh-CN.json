@@ -220,7 +220,8 @@
       "missingPath": "关联内容：{path}（内容缺失）",
       "noContent": "无关联内容",
       "missingNotice": "关联内容缺失：{path}",
-      "openFailed": "打开关联内容失败：{error}"
+      "openFailed": "打开关联内容失败：{error}",
+      "removeFailed": "解除关联内容失败：{error}"
     },
     "selectedContext": {
       "line": "已选择 {count} 行",

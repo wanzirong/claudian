@@ -2,7 +2,7 @@ import { setIcon } from 'obsidian';
 
 import { t } from '@/i18n/i18n';
 
-/** Read-only conversation fact shown in the info row; it may still be opened or, before the first message, removed. */
+/** Read-only conversation fact shown in the info row; it may still be opened or removed. */
 export interface ComposerInfoItem {
   label: string;
   icon?: string;

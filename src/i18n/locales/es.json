@@ -220,7 +220,8 @@
       "missingPath": "Contenido vinculado: {path}. Contenido faltante",
       "noContent": "Sin contenido vinculado",
       "missingNotice": "Falta el contenido vinculado: {path}",
-      "openFailed": "No se pudo abrir el contenido vinculado: {error}"
+      "openFailed": "No se pudo abrir el contenido vinculado: {error}",
+      "removeFailed": "No se pudo quitar el contenido vinculado: {error}"
     },
     "selectedContext": {
       "line": "{count} línea seleccionada",

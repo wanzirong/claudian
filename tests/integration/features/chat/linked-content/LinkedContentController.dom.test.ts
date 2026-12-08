@@ -41,6 +41,7 @@ async function flushPromises(): Promise<void> {
 function createHarness(options: {
   entries?: Array<TFile | TFolder>;
   rootLeaves?: Array<{ view?: unknown }>;
+  clearLockedContent?: () => Promise<void>;
 } = {}) {
   const root = createFolder('');
   const entries = new Map((options.entries ?? []).map(entry => [entry.path, entry]));
@@ -73,6 +74,7 @@ function createHarness(options: {
     getCachedVaultFolders: () => [...entries.values()].filter(
       (entry): entry is TFolder => entry instanceof TFolder,
     ),
+    ...(options.clearLockedContent ? { clearLockedContent: options.clearLockedContent } : {}),
   });
   onTestFinished(() => controller.destroy());
   return { app, controller, entries, explorerLeaf, openFile, revealInFolder };
@@ -333,9 +335,12 @@ describe('LinkedContentController DOM', () => {
     expect(harness.openFile).not.toHaveBeenCalled();
   });
 
-  it('removes editable Linked content from the info row but keeps locked content immutable', () => {
+  it('removes editable Linked content and keeps it fixed only while submitting', () => {
     const note = createFile('Notes/Plan.md');
-    const harness = createHarness({ entries: [note] });
+    const harness = createHarness({
+      entries: [note],
+      clearLockedContent: vi.fn().mockResolvedValue(undefined),
+    });
     const rowEl = document.body.createDiv();
     harness.controller.mountInfoRow(new ComposerInfoRow(rowEl as unknown as HTMLElement));
 
@@ -355,7 +360,39 @@ describe('LinkedContentController DOM', () => {
     harness.controller.commitSubmission(submission);
 
     expect(rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-main')!).not.toBeNull();
-    expect(rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-remove')!).toBeNull();
+    expect(rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-remove')!).not.toBeNull();
+  });
+
+  it('removes locked Linked content by clearing the Conversation association', async () => {
+    const note = createFile('Notes/Plan.md');
+    const clearLockedContent = vi.fn().mockResolvedValue(undefined);
+    const harness = createHarness({ entries: [note], clearLockedContent });
+    const rowEl = document.body.createDiv();
+    harness.controller.mountInfoRow(new ComposerInfoRow(rowEl as unknown as HTMLElement));
+    harness.controller.lock(note.path);
+
+    rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-remove')?.click();
+    await flushPromises();
+
+    expect(clearLockedContent).toHaveBeenCalledTimes(1);
+    expect(harness.controller.getSnapshot()).toEqual({ mode: 'locked', path: null });
+    expect(rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-main')!).toBeNull();
+  });
+
+  it('keeps locked Linked content when its Conversation cannot clear it', async () => {
+    const note = createFile('Notes/Plan.md');
+    const clearLockedContent = vi.fn().mockRejectedValue(new Error('save failed'));
+    const harness = createHarness({ entries: [note], clearLockedContent });
+    const rowEl = document.body.createDiv();
+    harness.controller.mountInfoRow(new ComposerInfoRow(rowEl as unknown as HTMLElement));
+    harness.controller.lock(note.path);
+
+    rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-remove')?.click();
+    await flushPromises();
+
+    expect(harness.controller.getSnapshot()).toEqual({ mode: 'locked', path: 'Notes/Plan.md' });
+    expect(rowEl.querySelector<HTMLInputElement>('.claudian-input-info-linked-main')!).not.toBeNull();
+    expect(Notice).toHaveBeenCalledWith('Failed to remove Linked content: save failed');
   });
 
   it('reconciles locked Linked content presentation when content disappears and returns', () => {

@@ -308,3 +308,38 @@ async function persistMetadata(conversation: Conversation): Promise<SessionMetad
       expect((metadata.providerState)?.forkSource).toBeUndefined();
     });
   });
+
+  describe('public metadata persistence - linked content removal', () => {
+    function linkedConversation(): Conversation {
+      return {
+        id: 'conv-unlink',
+        providerId: 'claude',
+        title: 'Unlink',
+        createdAt: testDate().getTime(),
+        lastActivityAt: testDate({ milliseconds: 500 }).getTime(),
+        sessionId: null,
+        messages: [],
+        linkedContentPath: 'notes/plan.md',
+      };
+    }
+
+    it('drops the persisted association so a reopened Conversation stays unlinked', async () => {
+      const conversation = linkedConversation();
+      await persistMetadata(conversation);
+      expect((await store.metadataReader.loadMetadata(conversation.id))?.linkedContentPath)
+        .toBe('notes/plan.md');
+
+      expect(await repository.clearLinkedContentPath(conversation.id)).toBe(true);
+
+      expect(repository.getMetadataSync(conversation.id)?.linkedContentPath).toBeUndefined();
+      expect((await store.metadataReader.loadMetadata(conversation.id))?.linkedContentPath)
+        .toBeUndefined();
+    });
+
+    it('reports no change when the Conversation has no Linked content', async () => {
+      const conversation = { ...linkedConversation(), linkedContentPath: undefined };
+      await persistMetadata(conversation);
+
+      expect(await repository.clearLinkedContentPath(conversation.id)).toBe(false);
+    });
+  });

@@ -167,6 +167,10 @@ export class ClaudianChatFeatureHost extends ClaudianFeatureHost implements Chat
     return this.domains.conversations.setLinkedContentPinned(contentPath, isPinned);
   }
 
+  clearConversationLinkedContent(id: string): Promise<void> {
+    return this.domains.conversations.clearLinkedContent(id);
+  }
+
   getWorkspaceConversationIds(): ReadonlySet<string> {
     return this.domains.views.getWorkspaceConversationIds();
   }

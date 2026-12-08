@@ -8,6 +8,7 @@ import { createSessionRuntimePool } from '@test/helpers/features/chat/SessionRun
 import { createHarness, releaseSideChatHarnesses, type SideChatDOMHarness } from '@test/helpers/features/chat/SideChatDOMHarness';
 import { fireEvent, within } from '@testing-library/dom';
 import { App, Component, TFile } from 'obsidian';
+import type { Mock } from 'vitest';
 
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
@@ -33,6 +34,7 @@ const note = Object.assign(new TFile(), {
 
 let backend: SideChatDOMHarness['backend'];
 let host: ChatFeatureHost;
+let clearConversationLinkedContent: Mock<(id: string) => Promise<void>>;
 
 async function createTab(linkedContentPath?: string, options: { steerable?: boolean } = {}): Promise<AssembledTabRuntime> {
   const harness = await createHarness(options);
@@ -50,7 +52,9 @@ async function createTab(linkedContentPath?: string, options: { steerable?: bool
     ...(linkedContentPath ? { linkedContentPath } : {}),
   } as Conversation;
   const pool = createSessionRuntimePool(() => plugin);
+  clearConversationLinkedContent = vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined);
   const plugin: ChatFeatureHost = await createChatFeatureHost({
+    clearConversationLinkedContent,
     executionPersistence: {
       registerExecutionBinding() {}, releaseExecutionBinding() {},
       assertConversationExecutionAuthority: async () => undefined,
@@ -283,8 +287,12 @@ it('shows the linked note in an info row under the input box', async () => {
     const info = within(row);
     const linked = info.getByRole('button', { name: 'Linked content: Notes/Plan.md' });
     expect(linked.textContent).toBe('Plan');
-    // Locked after the first message: shown, activatable, not removable.
-    expect(info.queryByRole('button', { name: /^Remove/ })).toBeNull();
+    // Locked after the first message: shown, activatable, and removable through its Conversation.
+    fireEvent.click(info.getByRole('button', { name: 'Remove Linked content: Notes/Plan.md' }));
+    await vi.waitFor(() => {
+      expect(info.queryByRole('button', { name: 'Linked content: Notes/Plan.md' })).toBeNull();
+    });
+    expect(clearConversationLinkedContent).toHaveBeenCalledWith('conversation-1');
     // The in-box tray is left to per-turn context.
     expect(within(tab.dom.inputWrapper).queryByRole('button', { name: /Linked content/ })).toBeNull();
 

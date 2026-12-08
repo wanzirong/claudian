@@ -113,6 +113,9 @@ export class SessionModel {
       getExcludedTags: () => plugin.settings.excludedTags,
       getCachedVaultFiles: () => this.presentation?.vaultIndex.getCachedVaultFiles() ?? [],
       getCachedVaultFolders: () => this.presentation?.vaultIndex.getCachedVaultFolders() ?? [],
+      clearLockedContent: async () => {
+        if (session.conversationId) await plugin.clearConversationLinkedContent(session.conversationId);
+      },
     });
     if (session.conversationId) this.linkedContentController.lock(plugin.getConversationMetadata(session.conversationId)?.linkedContentPath);
     else this.linkedContentController.resetAutoDraft();
