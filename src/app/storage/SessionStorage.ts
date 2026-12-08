@@ -12,6 +12,7 @@ import {
 import type { VaultFileAdapter } from '@/core/storage/VaultFileAdapter';
 import type {
   ConversationModelRecoverySource,
+  ConversationOrigin,
   SessionMetadata,
 } from '@/core/types';
 import { mapWithConcurrency } from '@/utils/concurrency';
@@ -108,18 +109,16 @@ export class SessionStorage implements SessionMetadataReader {
       if (version) {
         try {
           const id = record.metadata.id;
-          const candidates = [
-            { path: this.getMetadataPath(id), source: 'device' },
-            { path: this.getUnscopedMetadataPath(id), source: 'unscoped' },
-          ];
-          for (const { path, source } of candidates) {
-            if (!await this.adapter.exists(path)) continue;
-            if (source !== record.source) break;
-            const current = await this.adapter.stat(path);
-            if (current && current.mtime === version.mtime && current.size === version.size) {
-              return record;
-            }
-            break;
+          const unchanged = (current: { mtime: number; size: number } | null): boolean => (
+            current !== null && current.mtime === version.mtime && current.size === version.size
+          );
+          // A device record stays authoritative while its file is unchanged. A null stat may also mean
+          // the stat failed, so only an unscoped record goes on to rule out a device file by existence.
+          const device = await this.adapter.stat(this.getMetadataPath(id));
+          if (record.source === 'device') {
+            if (unchanged(device)) return record;
+          } else if (device === null && !await this.adapter.exists(this.getMetadataPath(id))) {
+            if (unchanged(await this.adapter.stat(this.getUnscopedMetadataPath(id)))) return record;
           }
         } catch {
           // Fall back to the normal read/retry path if version checks are unavailable.
@@ -255,6 +254,7 @@ export class SessionStorage implements SessionMetadataReader {
     const rawMetadata = parsed as Record<string, unknown>;
     if (
       rawMetadata.id !== expectedId
+      || typeof rawMetadata.title !== 'string'
       || typeof rawMetadata.id !== 'string'
       || !isValidSessionMetadataId(rawMetadata.id)
     ) {
@@ -274,8 +274,14 @@ export class SessionStorage implements SessionMetadataReader {
       modelRecoverySource: rawModelRecoverySource,
       linkedContentPath: _rawLinkedContentPath,
       currentNote: _rawCurrentNote,
+      projectId: rawProjectId,
+      origin: rawOrigin,
       ...metadataFields
     } = rawMetadata;
+    const origin = parseConversationOrigin(rawOrigin);
+    const projectId = typeof rawProjectId === 'string' && isValidSessionMetadataId(rawProjectId)
+      ? rawProjectId
+      : undefined;
     const selectedModel = typeof rawSelectedModel === 'string'
       ? rawSelectedModel
       : undefined;
@@ -286,6 +292,8 @@ export class SessionStorage implements SessionMetadataReader {
       ...(selectedModel !== undefined ? { selectedModel } : {}),
       ...(modelRecoverySource ? { modelRecoverySource } : {}),
       ...(linkedContent.path ? { linkedContentPath: linkedContent.path } : {}),
+      ...(projectId !== undefined ? { projectId } : {}),
+      ...(origin ? { origin } : {}),
       lastActivityAt,
     } as unknown as SessionMetadata;
     const needsMigration = !Number.isFinite(rawMetadata.lastActivityAt)
@@ -294,7 +302,9 @@ export class SessionStorage implements SessionMetadataReader {
       || 'lastResponseAt' in rawMetadata
       || linkedContent.needsMigration
       || (rawSelectedModel !== undefined && selectedModel === undefined)
-      || (rawModelRecoverySource !== undefined && modelRecoverySource === undefined);
+      || (rawModelRecoverySource !== undefined && modelRecoverySource === undefined)
+      || (rawProjectId !== undefined && projectId === undefined)
+      || (rawOrigin !== undefined && origin === undefined);
     const record = { metadata, needsMigration, source };
     if (version) this.readVersions.set(record, version);
     return record;
@@ -370,4 +380,12 @@ export class SessionStorage implements SessionMetadataReader {
     }
     return pathsById;
   }
+}
+
+function parseConversationOrigin(value: unknown): ConversationOrigin | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const { kind, conversationId } = value as Record<string, unknown>;
+  if (kind !== 'fork' && kind !== 'session-tool') return undefined;
+  if (typeof conversationId !== 'string' || !isValidSessionMetadataId(conversationId)) return undefined;
+  return { kind, conversationId };
 }

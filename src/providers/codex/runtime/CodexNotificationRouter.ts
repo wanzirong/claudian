@@ -1,11 +1,17 @@
+import { unwrapRecoveryPrompt } from '@/core/prompt/recoveryPrompt';
 import type { StreamChunk } from '@/core/types';
+import { t } from '@/i18n/i18n';
 import { parseCodexQuestionReply } from '@/providers/codex/normalization/codexQuestionNormalization';
 import {
   CODEX_ASYNC_QUESTION_RESULT,
   normalizeCodexToolInput,
   normalizeCodexWebSearchInput,
 } from '@/providers/codex/normalization/codexToolNormalization';
-import { extractCodexUserVisibleText, joinCodexUserTextParts } from '@/providers/codex/normalization/codexUserText';
+import {
+  extractCodexUserVisibleText,
+  getCodexStopHookFeedback,
+  joinCodexUserTextParts,
+} from '@/providers/codex/normalization/codexUserText';
 
 import type {
   AgentMessageItem,
@@ -15,6 +21,8 @@ import type {
   ErrorNotification,
   FileChangeItem,
   FileChangePatchUpdatedNotification,
+  GuardianReviewCompleted,
+  GuardianReviewStarted,
   ImageViewItem,
   ItemCompletedNotification,
   ItemStartedNotification,
@@ -26,6 +34,7 @@ import type {
   WebSearchItem,
 } from './codexAppServerTypes';
 import { CodexAssistantTextTracker } from './notifications/CodexAssistantTextTracker';
+import { describeAutoReview, isReportedReview } from './notifications/codexAutoReview';
 import { CodexCommandCorrelator } from './notifications/CodexCommandCorrelator';
 import { CodexDeferredExecCorrelator } from './notifications/CodexDeferredExecCorrelator';
 import {
@@ -54,6 +63,8 @@ import {
   type CodexToolUseChunk,
 } from './notifications/CodexToolLedger';
 
+const REVIEW_RESULT_WARNING = /^Automatic approval review (?:approved \(|denied \(|timed out |failed: )/;
+
 type ChunkEmitter = (chunk: StreamChunk) => void;
 
 /**
@@ -67,6 +78,8 @@ export class CodexNotificationRouter {
   #seenWebSearchIds = new Set<string>();
   #planUpdateCounter = 0;
   #startedUserMessageIds = new Set<string>();
+  /** Completion recovery replays a turn's items; each hook prompt marks its boundary once. */
+  #hookPromptIds = new Set<string>();
   readonly #ledger = new CodexToolLedger();
   readonly #assistantText: CodexAssistantTextTracker;
   readonly #commands: CodexCommandCorrelator;
@@ -77,6 +90,7 @@ export class CodexNotificationRouter {
     private readonly emitChunk: ChunkEmitter,
     private readonly workingDirectory?: string,
     streamRawExecCalls = false,
+    private readonly onReview?: (...review: [phase: 'started', event: GuardianReviewStarted] | [phase: 'completed', event: GuardianReviewCompleted]) => void,
   ) {
     const sink: CodexToolChunkSink = {
       emit: chunk => this.#emit(chunk),
@@ -149,6 +163,24 @@ export class CodexNotificationRouter {
         this.#emit({ type: 'usage', usage: projectTokenUsage(usageParams), sessionId: usageParams.threadId });
         break;
       }
+      case 'item/autoApprovalReview/started':
+        this.onReview?.('started', params as GuardianReviewStarted);
+        break;
+      case 'item/autoApprovalReview/completed': {
+        const event = params as GuardianReviewCompleted;
+        if (this.onReview) this.onReview('completed', event);
+        else if (isReportedReview(event)) this.#emit({ type: 'notice', content: describeAutoReview(event, false) });
+        break;
+      }
+      case 'guardianWarning': {
+        const { message } = params as { message: string };
+        // Legacy text repeating a structured review result, which the review notice already shows.
+        if (!REVIEW_RESULT_WARNING.test(message)) this.#emit({ type: 'notice', level: 'warning', content: message });
+        break;
+      }
+      case 'autoApprovalReview/strictReviewRequired':
+        this.#emit({ type: 'notice', content: t('chat.approval.review.strictRequired') });
+        break;
       case 'turn/plan/updated':
         this.#onPlanUpdated(params as TurnPlanUpdatedNotification);
         break;
@@ -165,6 +197,7 @@ export class CodexNotificationRouter {
 
   #resetTurn(): void {
     this.#startedUserMessageIds.clear();
+    this.#hookPromptIds.clear();
     this.#ledger.clear();
     this.#assistantText.reset();
     this.#commands.reset();
@@ -372,6 +405,14 @@ export class CodexNotificationRouter {
         this.#emit({ type: 'context_compacted' });
         break;
 
+      case 'hookPrompt': {
+        if (this.#hookPromptIds.has(item.id)) break;
+        this.#hookPromptIds.add(item.id);
+        const feedback = getCodexStopHookFeedback(item.fragments);
+        if (feedback !== null) this.#emit({ type: 'stop_hook', content: feedback });
+        break;
+      }
+
       default:
         if (itemId && rawResult) {
           this.#emit({ type: 'tool_result', id: itemId, ...rawResult });
@@ -434,7 +475,7 @@ export class CodexNotificationRouter {
     }
 
     this.#deferred.publishPending();
-    this.#assistantText.completeTurnMessage(
+    this.#assistantText.completeLegacyMessage(
       firstString(payload.text, payload.message),
       payload.memory_citation ?? payload.memoryCitation,
     );
@@ -575,8 +616,9 @@ export class CodexNotificationRouter {
       return;
     }
 
+    // Decode replay envelopes intact; image cleanup would change their recorded length.
     const rawContent = joinCodexUserTextParts(
-      item.content.map((part) => (part.type === 'text' ? part.text : '')),
+      item.content.map((part) => (part.type === 'text' ? unwrapRecoveryPrompt(part.text) : '')),
       '\n\n',
     );
     const visibleContent = extractCodexUserVisibleText(rawContent);

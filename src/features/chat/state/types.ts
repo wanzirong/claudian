@@ -43,8 +43,6 @@ export interface PendingToolCall {
   parentEl: HTMLElement | null;
 }
 
-export type TabAttentionKind = 'review' | 'action-required';
-
 export type TabReviewOutcome = 'completed' | 'error';
 
 export type TabAttention =
@@ -58,6 +56,12 @@ export type TabAttention =
       since: number;
     }
   | null;
+
+/** Open thinking content survives the absence of its rendered block. */
+export interface StreamingThinkingBlock {
+  content: string;
+  readonly startTime: number;
+}
 
 /** Stored selection state from editor polling. */
 export interface StoredSelection {
@@ -76,14 +80,8 @@ export interface ChatStateData {
   // Message state
   messages: ChatMessage[];
 
-  /** Guards against concurrent operations while the tab resets to a new chat. */
-  isResettingToNewChat: boolean;
-  /** Guards against concurrent operations during conversation switching. */
-  isSwitchingConversation: boolean;
   /** Guards the destructive rewind transaction from overlapping tab actions. */
   isRewinding: boolean;
-  /** Local tab state is ahead of persisted conversation metadata. */
-  hasPendingConversationSave: boolean;
 
   // Conversation identity
   currentConversationId: string | null;
@@ -94,12 +92,8 @@ export interface ChatStateData {
   // Active streaming DOM state
   currentContentEl: HTMLElement | null;
   currentTextEl: HTMLElement | null;
-  currentTextContent: string;
   currentThinkingState: ThinkingBlockState | null;
-  thinkingEl: HTMLElement | null;
   queueIndicatorEl: HTMLElement | null;
-  /** Debounce timeout for showing thinking indicator after inactivity. */
-  thinkingIndicatorTimeout: number | null;
 
   // Tool tracking maps
   toolCallElements: Map<string, HTMLElement>;
@@ -109,16 +103,6 @@ export interface ChatStateData {
 
   // Context window usage
   usage: UsageInfo | null;
-
-  // Runtime-only attention state
-  attention: TabAttention;
-
-  // Auto-scroll control during streaming
-  autoScrollEnabled: boolean;
-
-  // Response timer state
-  responseStartTime: number | null;
-  flavorTimerInterval: number | null;
 }
 
 /**
@@ -133,14 +117,34 @@ export type ChatActivity =
   | { kind: 'tool'; tool: ToolCallInfo }
   | { kind: 'error'; message: string };
 
+/** Read side of one foreground turn owner, for presentation state that derives from it. */
+export interface TurnActivity {
+  /** A response is admitted and has not reached settlement; it can still be cancelled. */
+  readonly isInFlight: boolean;
+  /** Recorded for the rest of the admitted turn, through settlement; provider events cannot clear it. */
+  readonly cancelRequested: boolean;
+  /** Identifies the response that owns streaming presentation; invalidation supersedes it. */
+  readonly streamGeneration: number;
+  subscribe(listener: () => void): () => void;
+}
+
+/**
+ * One streamed block as received, for session observers. Text and thinking carry everything so far
+ * in their block, located by the response message and the block's position in it; tools by id.
+ */
+export type ResponseProgress =
+  | { readonly kind: 'text' | 'thinking'; readonly messageId: string; readonly blockIndex: number; readonly text: string }
+  | { readonly kind: 'tool'; readonly messageId: string; readonly toolId: string; readonly toolName: string; readonly status: ToolCallInfo['status'] };
+
 /** Callbacks for ChatState changes. */
 export interface ChatStateCallbacks {
   onStreamingStateChanged?: (isStreaming: boolean) => void;
   onRewindingStateChanged?: (isRewinding: boolean) => void;
   onConversationChanged?: (id: string | null) => void;
   onUsageChanged?: (usage: UsageInfo | null) => void;
+  /** The transcript was replaced, cleared or truncated, rather than appended to. */
+  onMessagesReplaced?: () => void;
   onAttentionChanged?: (attention: TabAttention) => void;
-  onAutoScrollChanged?: (enabled: boolean) => void;
 }
 
 // Re-export types that are used across the chat feature

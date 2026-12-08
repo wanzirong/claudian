@@ -6,9 +6,9 @@ import {
   CODEX_WEB_SEARCH_RESULT,
   isCodexFailedToolStatus,
   isCodexToolOutputError,
+  normalizeCodexMCPToolCompletion,
   normalizeCodexMCPToolInput,
   normalizeCodexMCPToolName,
-  normalizeCodexMCPToolState,
   normalizeCodexToolCall,
   normalizeCodexToolInput,
   normalizeCodexToolName,
@@ -146,7 +146,7 @@ export function projectCommandToolResult(
 ): CodexToolResultProjection {
   const output = item.aggregatedOutput ?? '';
   return {
-    content: rawResult?.content ?? normalizeCodexToolResult(normalizeCodexToolName('command_execution'), output),
+    content: rawResult?.content ?? output,
     isError: item.exitCode !== null
       ? item.exitCode !== 0
       : rawResult?.isError ?? isCodexToolOutputError(output),
@@ -439,12 +439,8 @@ export function projectMCPToolUse(item: MCPToolCallItem): CodexToolUseProjection
 }
 
 export function projectMCPToolResult(item: MCPToolCallItem): CodexToolResultProjection {
-  const state = normalizeCodexMCPToolState(item.status, item.result, item.error);
-  return {
-    // A completion without a terminal status or output did not report success.
-    content: state.result ?? 'Failed',
-    isError: state.isError,
-  };
+  const { result, isError } = normalizeCodexMCPToolCompletion(item.status, item.result, item.error);
+  return { content: result, isError };
 }
 
 // -- dynamicToolCall ----------------------------------------------------------
@@ -453,7 +449,7 @@ export function projectDynamicToolResult(item: DynamicToolCallItem): CodexToolRe
   const content = (item.contentItems ?? [])
     .map(contentItem => contentItem.type === 'inputText'
       ? contentItem.text
-      : contentItem.imageUrl)
+      : contentItem.type === 'inputImage' ? contentItem.imageUrl : undefined)
     .filter(Boolean)
     .join('\n');
   return {

@@ -1,12 +1,15 @@
 import type { ProviderToolPolicy } from '@/core/execution';
+import { t } from '@/i18n/i18n';
 import type {
   Thread,
   ThreadForkResult,
   ThreadResumeResult,
-  ThreadRollbackResult,
+  ThreadRevertResult,
   ThreadStartResult,
+  Turn,
 } from '@/providers/codex/runtime/codexAppServerTypes';
 import type { CodexRPCTransport } from '@/providers/codex/runtime/CodexRPCTransport';
+import { CODEX_SESSION_TOOL_VERSION, isCodexSessionTool } from '@/providers/codex/runtime/CodexSessionTools';
 import type { CodexThreadScope } from '@/providers/codex/runtime/CodexThreadScope';
 import {
   CODEX_WORKSPACE_DEPENDENCY_TOOL_NAME,
@@ -30,7 +33,7 @@ export interface CodexThreadRequest {
   readonly policy: CodexPolicy;
   readonly serviceTier: string | null;
   readonly baseInstructions: string;
-  readonly persistExtendedHistory: boolean | undefined;
+  readonly persistExtendedHistory: boolean;
   readonly toolPolicy: ProviderToolPolicy;
 }
 
@@ -51,7 +54,7 @@ export interface CodexThreadBinderHost {
   /** An existing thread was resumed into the current process. */
   threadResumed(thread: Thread): void;
   /** thread/start created the session's native thread. */
-  threadStarted(run: CodexActiveRun, identity: CodexThreadIdentity & { threadId: string }): void;
+  threadStarted(run: CodexActiveRun, identity: CodexThreadIdentity & { threadId: string; sessionToolVersion: number | null }): void;
   /** A fork child exists; its identity is durable before the child is resumed. */
   forkTargetAdopted(run: CodexActiveRun, target: CodexPendingForkTarget): void;
   /** The pending fork was materialized at its checkpoint. */
@@ -67,11 +70,11 @@ export class CodexThreadBinder {
   #pendingForkTarget: CodexPendingForkTarget | undefined;
   #forkIdentityPromise: Promise<CodexPendingForkTarget> | null = null;
   #forkSetupPromise: Promise<CodexEnsuredThread> | null = null;
-  #loadedThreadId: string | null = null;
+  /** The thread this generation loaded and the base instructions it was loaded with. */
+  #loadedThread: { readonly threadId: string; readonly baseInstructions: string } | null = null;
   /** Sandbox mode in effect on the loaded thread; turn/start overrides persist across turns. */
   #loadedThreadSandbox: string | null = null;
   #loadedThreadSandboxRevision = 0;
-  #loadedThreadBaseInstructions: string | null = null;
   #supportsApprovalReviewer = false;
 
   constructor(
@@ -121,10 +124,41 @@ export class CodexThreadBinder {
 
   /** The generation that loaded threads is no longer attached. */
   unload(): void {
-    this.#loadedThreadId = null;
+    this.#loadedThread = null;
     this.#setLoadedThreadSandbox(null);
-    this.#loadedThreadBaseInstructions = null;
     this.#supportsApprovalReviewer = false;
+  }
+
+  /** Resume by id: after a revert the original rollout still exists but is no longer current. */
+  async rewindTurn(threadId: string, userId: string, isCurrent: () => boolean) {
+    const scope = this.connection.scope!;
+    const transport = this.connection.transport!;
+    const { thread } = this.#loadedThread?.threadId === threadId
+      ? await transport.request<{ thread: Thread }>('thread/read', { threadId, includeTurns: false })
+      : await scope.open<ThreadResumeResult>('thread/resume', { threadId, excludeTurns: true });
+    if (thread.id !== threadId || !isCurrent()) throw new Error(t('chat.rewind.targetMissing'));
+    if (thread.historyMode !== 'paginated') throw new Error(t('chat.rewind.legacyCodex'));
+    if (thread.status.type === 'active') throw new Error(t('chat.rewind.busy'));
+
+    let cursor: string | null = null;
+    let first = true;
+    do {
+      const page: { data: Turn[]; nextCursor?: string | null } = await transport.request('thread/turns/list', {
+        threadId, sortDirection: 'asc', itemsView: 'full', limit: 32, cursor,
+      });
+      for (const turn of page.data) {
+        const users = turn.items.filter(item => item.type === 'userMessage');
+        // Live prompts carry item IDs. Earlier saved prompts can carry the enclosing turn ID.
+        // A turn ID alone cannot distinguish the original prompt from a steer in that turn.
+        if (users[0]?.id === userId || (turn.id === userId && users.length === 1)) {
+          if (!isCurrent()) throw new Error(t('chat.rewind.busy'));
+          return { path: await this.#revertBeforeTurn(transport, threadId, turn.id), emptied: first };
+        }
+        first = false;
+      }
+      cursor = page.nextCursor ?? null;
+    } while (cursor && isCurrent());
+    return null;
   }
 
   async ensureThread(
@@ -145,8 +179,8 @@ export class CodexThreadBinder {
     if (
       identity.threadId
       && (
-        this.#loadedThreadId !== identity.threadId
-        || this.#loadedThreadBaseInstructions !== request.baseInstructions
+        this.#loadedThread?.threadId !== identity.threadId
+        || this.#loadedThread.baseInstructions !== request.baseInstructions
       )
     ) {
       if (request.persistExtendedHistory === false) {
@@ -172,10 +206,9 @@ export class CodexThreadBinder {
       };
     }
 
+    // Only provider-default threads get dynamic tools, session tools included.
     const dynamicTools = shouldExposeDynamicTools(request.toolPolicy)
-      ? this.connection.dynamicToolRegistry.getThreadStartSpecs().filter(spec =>
-        isThreadStartToolAllowed(request.toolPolicy, spec.namespace, spec.name)
-      )
+      ? this.connection.dynamicToolRegistry.getThreadStartSpecs()
       : [];
     const result = await scope.open<ThreadStartResult>(
       'thread/start',
@@ -185,7 +218,7 @@ export class CodexThreadBinder {
         ...(request.persistExtendedHistory === false
           ? { ephemeral: true }
           : {}),
-        ...persistExtendedHistoryParam(request),
+        persistExtendedHistory: request.persistExtendedHistory,
         ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
       },
     );
@@ -195,6 +228,8 @@ export class CodexThreadBinder {
     this.host.threadStarted(run, {
       threadId: result.thread.id,
       sessionFilePath,
+      sessionToolVersion: dynamicTools.some(spec => isCodexSessionTool(spec.namespace, spec.name))
+        ? CODEX_SESSION_TOOL_VERSION : null,
       workspaceDependencyToolVersion: dynamicTools.some(spec =>
         spec.namespace === CODEX_WORKSPACE_DEPENDENCY_TOOL_NAMESPACE
         && spec.name === CODEX_WORKSPACE_DEPENDENCY_TOOL_NAME
@@ -268,7 +303,7 @@ export class CodexThreadBinder {
         lastTurnId: fork.resumeAt,
         ...this.#threadConfig(request, withLegacyToolInstructions(request.baseInstructions)),
         persistExtendedHistory: false,
-      } : {});
+      } : { lastTurnId: fork.resumeAt });
     }
 
     if (!isCurrent()) {
@@ -277,8 +312,7 @@ export class CodexThreadBinder {
 
     if (request.persistExtendedHistory === false) {
       // thread/fork already loaded the ephemeral child at the captured checkpoint.
-      this.#loadedThreadId = target.threadId;
-      this.#loadedThreadBaseInstructions = request.baseInstructions;
+      this.#loadedThread = { threadId: target.threadId, baseInstructions: request.baseInstructions };
       this.#consumePendingFork(run);
       return { threadId: target.threadId, sessionFilePath: null };
     }
@@ -302,29 +336,27 @@ export class CodexThreadBinder {
     if (checkpointIndex < 0) {
       throw new Error(`Fork checkpoint not found: ${fork.resumeAt}`);
     }
-    const rollbackCount = resumeResult.thread.turns.length - checkpointIndex - 1;
-    if (rollbackCount > 0) {
-      const rollbackResult = await transport.request<ThreadRollbackResult>(
-        'thread/rollback',
-        {
-          threadId: target.threadId,
-          numTurns: rollbackCount,
-        },
-      );
-      if (!isCurrent()) {
-        throw new Error('Codex fork setup was interrupted while rolling back the child.');
-      }
-      if (rollbackResult.thread.id !== target.threadId) {
-        throw new Error('Codex rolled back a different thread than the owned fork target.');
-      }
+    // Children adopted before thread/fork received lastTurnId still carry later turns.
+    const firstLaterTurn = resumeResult.thread.turns[checkpointIndex + 1];
+    let sessionFilePath = this.connection.toHostPath(resumeResult.thread.path) ?? target.sessionFilePath ?? null;
+    if (firstLaterTurn) {
+      sessionFilePath = await this.#revertBeforeTurn(transport, target.threadId, firstLaterTurn.id);
+      if (!isCurrent()) throw new Error('Codex fork setup was interrupted while reverting the child.');
     }
 
     this.#consumePendingFork(run);
     return {
       threadId: target.threadId,
-      sessionFilePath: target.sessionFilePath ?? null,
+      sessionFilePath,
       forkCheckpoint: fork.resumeAt,
     };
+  }
+
+  async #revertBeforeTurn(transport: CodexRPCTransport, threadId: string, beforeTurnId: string): Promise<string> {
+    const { thread } = await transport.request<ThreadRevertResult>('thread/revert', { threadId, beforeTurnId });
+    const path = this.connection.toHostPath(thread.path);
+    if (thread.id !== threadId || !path) throw new Error(t('chat.rewind.targetMissing'));
+    return path;
   }
 
   #resolveForkIdentity(
@@ -400,7 +432,7 @@ export class CodexThreadBinder {
           ? withLegacyToolInstructions(request.baseInstructions)
           : request.baseInstructions,
       ),
-      ...persistExtendedHistoryParam(request),
+      persistExtendedHistory: request.persistExtendedHistory,
     };
   }
 
@@ -409,9 +441,8 @@ export class CodexThreadBinder {
     result: ThreadStartResult,
     baseInstructions: string,
   ): void {
-    this.#loadedThreadId = threadId;
+    this.#loadedThread = { threadId, baseInstructions };
     this.#setLoadedThreadSandbox(sandboxModeOf(result.sandbox));
-    this.#loadedThreadBaseInstructions = baseInstructions;
   }
 
   #recordApprovalReviewer(result: ThreadStartResult, requested: unknown): void {
@@ -430,31 +461,8 @@ function withLegacyToolInstructions(baseInstructions: string): string {
   return `${baseInstructions}\n\n${LEGACY_WORKSPACE_DEPENDENCY_INSTRUCTIONS}`;
 }
 
-function persistExtendedHistoryParam(request: CodexThreadRequest): { persistExtendedHistory?: boolean } {
-  return request.persistExtendedHistory !== undefined
-    ? { persistExtendedHistory: request.persistExtendedHistory }
-    : {};
-}
-
 function shouldExposeDynamicTools(policy: ProviderToolPolicy): boolean {
-  return (
-    policy.kind === 'provider-default'
-    || policy.kind === 'unrestricted'
-    || policy.kind === 'allow-list'
-  );
-}
-
-function isThreadStartToolAllowed(
-  policy: ProviderToolPolicy,
-  namespace: string | null | undefined,
-  name: string,
-): boolean {
-  if (policy.kind === 'provider-default' || policy.kind === 'unrestricted') {
-    return true;
-  }
-  if (policy.kind !== 'allow-list') return false;
-  const qualified = namespace ? `${namespace}.${name}` : name;
-  return policy.names.includes(name) || policy.names.includes(qualified);
+  return policy.kind === 'provider-default';
 }
 
 function normalizeString(value: unknown): string | null {

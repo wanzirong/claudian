@@ -12,6 +12,10 @@ export {
   PendingInteractionLedger,
 } from './PendingInteractionLedger';
 export {
+  type ProviderBackgroundTask,
+  type ProviderBackgroundTaskKind,
+} from './ProviderBackgroundTask';
+export {
   type ProviderExecutionBackend,
   type ProviderNativePersistence,
   type ProviderNativeResumeSeed,
@@ -23,7 +27,9 @@ export {
   type ProviderAsyncSubagentCompletedEvent,
   type ProviderBackgroundEventScope,
   type ProviderBackgroundOutputEvent,
+  type ProviderBackgroundTasksChangedEvent,
   type ProviderBackgroundTurnCompletedEvent,
+  type ProviderBackgroundTurnCompletionReason,
   type ProviderBackgroundTurnStartedEvent,
   type ProviderCancelledEvent,
   type ProviderCitationsEvent,
@@ -41,6 +47,7 @@ export {
   type ProviderSessionEvent,
   type ProviderSessionEventScope,
   type ProviderSessionStateChangedEvent,
+  type ProviderStopHookEvent,
   type ProviderSubagentProgressEvent,
   type ProviderSubagentUpdatedEvent,
   type ProviderTaskNotificationEvent,
@@ -74,6 +81,7 @@ export {
   type ProviderExecutionContext,
   type ProviderExecutionInputBlock,
   type ProviderExecutionRequest,
+  type ProviderExplicitInstructionPurpose,
   type ProviderLinkedContentContext,
   type ProviderSystemInstructions,
   type ProviderToolPolicy,
@@ -83,6 +91,9 @@ export {
   type ProviderExecutionSession,
 } from './ProviderExecutionSession';
 export {
+  type ProviderActionKind,
+  type ProviderActionSummary,
+  type ProviderApprovalChoice,
   type ProviderApprovalDecisionOption,
   type ProviderApprovalInteractionRequest,
   type ProviderApprovalInteractionResponse,
@@ -91,6 +102,7 @@ export {
   type ProviderInteractionPort,
   type ProviderQuestionInteractionRequest,
   type ProviderQuestionInteractionResponse,
+  resolveApprovalChoice,
 } from './ProviderInteractionPort';
 export {
   type ProviderSessionInvalidation,
@@ -98,6 +110,10 @@ export {
   type ProviderSessionSnapshot,
   type ProviderSessionStatus,
 } from './ProviderSessionSnapshot';
+export {
+  isSessionToolPolicyAllowed,
+  type ProviderSessionToolPort,
+} from './ProviderSessionToolPort';
 export {
   type RequestedRunCancelSource,
   RequestedRunChannel,

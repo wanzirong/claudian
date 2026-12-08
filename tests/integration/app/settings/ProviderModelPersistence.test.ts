@@ -2,6 +2,7 @@ import '@/providers';
 
 import { DEFAULT_CLAUDIAN_SETTINGS } from '@test/helpers/defaultSettings';
 import { modelCatalogCases as cases } from '@test/helpers/providerModelCatalogs';
+import { writeGrokCatalog } from '@test/helpers/providers/grokSettings';
 
 import { ClaudianSettingsStorage } from '@/app/settings/ClaudianSettingsStorage';
 import { SettingsCoordinator } from '@/app/settings/SettingsCoordinator';
@@ -9,7 +10,8 @@ import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import type { VaultFileAdapter } from '@/core/storage/VaultFileAdapter';
 import { getClaudeProviderSettings } from '@/providers/claude/settings';
 import { getCodexProviderSettings } from '@/providers/codex/settings';
-import { getGrokProviderSettings, updateCurrentGrokCatalog } from '@/providers/grok/settings';
+import { getDeepSeekProviderSettings } from '@/providers/deepseek/settings';
+import { getGrokProviderSettings } from '@/providers/grok/settings';
 import { getOpencodeProviderSettings } from '@/providers/opencode/settings';
 import { getPiProviderSettings } from '@/providers/pi/settings';
 
@@ -18,10 +20,10 @@ it.each(cases)('$id persists selected metadata without saving the available cata
   populate(settings);
   let content = '';
   const adapter = {
-    exists: jest.fn(async () => Boolean(content)),
-    read: jest.fn(async () => content),
-    write: jest.fn(async (_path: string, value: string) => { content = value; }),
-    delete: jest.fn(async () => undefined),
+    exists: vi.fn(async () => Boolean(content)),
+    read: vi.fn(async () => content),
+    write: vi.fn(async (_path: string, value: string) => { content = value; }),
+    delete: vi.fn(async () => undefined),
   } as unknown as VaultFileAdapter;
   const storage = new ClaudianSettingsStorage(adapter, DEFAULT_CLAUDIAN_SETTINGS);
   const expectedMetadata = read(settings)[0];
@@ -41,10 +43,12 @@ it.each(cases)('$id keeps an unavailable saved selection unchanged', ({ id: prov
   populate(settings);
   const current = settings.providerConfigs[providerId]!;
   current.visibleModels = [...current.visibleModels as string[], 'missing-model'];
+  if (providerId === 'deepseek') current.visibleModels = ['deepseek:native/missing-model'];
   if (providerId === 'pi') current.visibleModels = ['pi:anthropic/missing-model'];
   if (providerId === 'grok') current.visibleModels = ['missing-model'];
   if (providerId === 'codex') current.visibleModels = ['missing-model'];
   const decoded = {
+    deepseek: getDeepSeekProviderSettings,
     claude: getClaudeProviderSettings,
     codex: getCodexProviderSettings,
     grok: getGrokProviderSettings,
@@ -68,7 +72,7 @@ it.each(cases)('$id does not restore removed models from an older selected snaps
   const config = restored.providerConfigs[id]!;
   const selected = config.visibleModels;
   if (id === 'grok') {
-    updateCurrentGrokCatalog(restored, { defaultModelId: null, fingerprint: 'new', refreshedAt: 20, models: [] });
+    writeGrokCatalog(restored, { defaultModelId: null, fingerprint: 'new', refreshedAt: 20, models: [] });
   } else {
     config.discoveredModels = [];
   }
@@ -76,7 +80,10 @@ it.each(cases)('$id does not restore removed models from an older selected snaps
   const unavailable = await storage.load();
   expect(unavailable.providerConfigs[id]!.visibleModels).toEqual(selected);
   expect(read(unavailable)).toEqual([]);
-  expect(ProviderRegistry.getChatUIConfig(id).getModelOptions(unavailable)).toEqual([]);
+  const options = ProviderRegistry.getChatUIConfig(id).getModelOptions(unavailable);
+  const unavailableOption = expect.objectContaining({ value: (selected as string[])[0], label: expect.stringContaining('unavailable') });
+  const expectedOptions = id === 'deepseek' ? [unavailableOption] : [];
+  expect(options).toEqual(expectedOptions);
 });
 
 it.each(cases)('$id keeps runtime catalog and selection intact when persistence fails', async ({ id, populate, read }) => {
@@ -194,8 +201,6 @@ it.each(cases.flatMap(entry => [false, true].map(unavailable => ({ ...entry, una
     const selected = ProviderRegistry.getChatUIConfig(id).getModelOptions(settings)[0].value;
     settings.savedProviderModel = { [id]: selected };
     settings.savedProviderEffort = { [id]: 'low' };
-    settings.customContextLimits = { [selected]: 128_000, 'deselected-model': 32_000 };
-    const originalLimits = { ...settings.customContextLimits };
     if (unavailable) {
       const config = settings.providerConfigs[id]!;
       config.discoveredModels = [];
@@ -212,8 +217,6 @@ it.each(cases.flatMap(entry => [false, true].map(unavailable => ({ ...entry, una
     } as unknown as VaultFileAdapter, DEFAULT_CLAUDIAN_SETTINGS).save(settings);
     expect(JSON.parse(content).savedProviderModel[id]).toBe(selected);
     expect(JSON.parse(content).savedProviderEffort[id]).toBe('low');
-    expect(JSON.parse(content).customContextLimits).toEqual({ [selected]: 128_000 });
-    expect(settings.customContextLimits).toEqual(originalLimits);
   },
 );
 
@@ -236,46 +239,18 @@ it('keeps xHigh for an explicitly selected Grok model while its capabilities are
     .toEqual({ 'temporarily-unavailable': 'xhigh' });
 });
 
-
-it('cleans context overrides by provider identity while preserving resolved aliases and snippet templates', async () => {
+it('keeps a prefixed Antigravity selection and its projections on save', async () => {
   const settings = structuredClone(DEFAULT_CLAUDIAN_SETTINGS);
-  for (const { populate } of cases) populate(settings);
-  settings.providerConfigs.claude = { enabled: true, visibleModels: ['claude-sonnet-resolved'],
-    discoveredModels: [{ value: 'sonnet', resolvedModel: 'claude-sonnet-resolved', label: 'Sonnet', description: '' }] };
-  settings.customContextLimits = {
-    'claude-sonnet-resolved': 128_000,
-    'claude-code/sonnet': 128_000,
-    Sonnet: 128_000,
-    selected: 128_000,
-    'grok/selected': 128_000,
-    'openai-codex/selected': 64_000,
-    'grok/gpt-5.5': 64_000,
-    removed: 32_000,
-  };
-  settings.envSnippets = [{ id: 'template', name: 'Template', description: '', envVars: '',
-    contextLimits: { removed: 32_000 }, modelAliases: { removed: 'Template model' } }];
-  const before = structuredClone(settings);
+  settings.providerConfigs.antigravity = { enabled: true, visibleModels: ['gemini-4-argon'] };
+  settings.savedProviderModel = { antigravity: 'antigravity/gemini-4-argon' };
+  settings.savedProviderEffort = { antigravity: 'high' };
   let content = '';
   const storage = new ClaudianSettingsStorage({
-    exists: async () => Boolean(content),
-    read: async () => content,
-    write: async (_path: string, value: string) => { content = value; },
-    delete: async () => undefined,
+    exists: async () => Boolean(content), read: async () => content,
+    write: async (_path: string, value: string) => { content = value; }, delete: async () => undefined,
   } as unknown as VaultFileAdapter, DEFAULT_CLAUDIAN_SETTINGS);
   await storage.save(settings);
-  const expected = {
-    'claude-sonnet-resolved': 128_000, 'claude-code/sonnet': 128_000,
-    Sonnet: 128_000, selected: 128_000, 'grok/selected': 128_000,
-  };
-  expect(JSON.parse(content).customContextLimits).toEqual(expected);
-  expect(JSON.parse(content).envSnippets).toEqual(settings.envSnippets);
-  expect(settings).toEqual(before);
-
-  // An otherwise normalized file still triggers cleanup when only this map is stale.
   const saved = JSON.parse(content);
-  content = JSON.stringify({ ...saved, customContextLimits: { ...expected, removed: 32_000 } });
-  const restored = await storage.load();
-  expect(restored.customContextLimits).toEqual(expected);
-  expect(JSON.parse(content).customContextLimits).toEqual(expected);
-  expect(restored.envSnippets).toEqual(settings.envSnippets);
+  expect(saved.savedProviderModel.antigravity).toBe('antigravity/gemini-4-argon');
+  expect(saved.savedProviderEffort.antigravity).toBe('high');
 });

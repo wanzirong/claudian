@@ -5,7 +5,7 @@ import type { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import type { ProviderSettingsCoordinator } from '@/core/providers/ProviderSettingsCoordinator';
 import type { ProviderId, ProviderSessionArchive } from '@/core/providers/types';
 import type { ClaudianSettings } from '@/core/types';
-import { setLocale } from '@/i18n/i18n';
+import { setLocale, t } from '@/i18n/i18n';
 import type { Locale } from '@/i18n/types';
 import { getVaultPath } from '@/utils/path';
 
@@ -13,17 +13,17 @@ import { ConversationRepository } from '../conversations/ConversationRepository'
 import { ConversationService } from '../conversations/ConversationService';
 import { NativeSessionArchiveSync } from '../conversations/NativeSessionArchiveSync';
 import { SessionMetadataLoader } from '../conversations/SessionMetadataLoader';
+import { ProjectService } from '../projects/ProjectService';
 import { ChatModelSelectionCoordinator } from '../settings/ChatModelSelectionCoordinator';
 import { PinnedLinkedContentPathCoordinator } from '../settings/PinnedLinkedContentPathCoordinator';
 import { RuntimeSettingsCoordinator } from '../settings/RuntimeSettingsCoordinator';
 import { SettingsCoordinator } from '../settings/SettingsCoordinator';
 import { SharedStorageService } from '../storage/SharedStorageService';
-import { TabWorkspaceMigrationCoordinator } from '../storage/TabWorkspaceMigrationCoordinator';
 
 export type StartupProviderCatalog = Pick<
   typeof ProviderRegistry,
-  | 'getCapabilities'
   | 'getConversationHistoryService'
+  | 'getEnabledProviderIds'
   | 'getProviderDisplayName'
   | 'getRegisteredProviderIds'
   | 'getSettingsStorageAdapter'
@@ -32,7 +32,6 @@ export type StartupProviderCatalog = Pick<
 export type StartupProviderSettings = Pick<
   typeof ProviderSettingsCoordinator,
   | 'getProviderSettingsSnapshot'
-  | 'invalidateConversationSessions'
   | 'normalizeAllModelVariants'
   | 'normalizeProviderSelection'
   | 'persistProjectedProviderState'
@@ -40,14 +39,11 @@ export type StartupProviderSettings = Pick<
 >;
 
 export interface ApplicationStartupOptions {
-  /** Plugin data owner for settings files and the legacy tab snapshot. */
+  /** Plugin owner of the settings files and session storage. */
   readonly plugin: Plugin;
   readonly defaultSettings: Readonly<ClaudianSettings>;
   readonly providers: StartupProviderCatalog;
   readonly providerSettings: StartupProviderSettings;
-  /** Defers sessions not selected for restoration to the background metadata scan. */
-  readonly deferNonRestoredSessionMetadata: boolean;
-  isChatView(value: unknown): boolean;
   isUnloading(): boolean;
   publishCommittedSettings(
     settings: Readonly<ClaudianSettings>,
@@ -72,24 +68,30 @@ export interface ApplicationDomains {
   readonly nativeSessionArchives: NativeSessionArchiveSync;
   readonly runtimeSettings: RuntimeSettingsCoordinator;
   readonly sessionMetadata: SessionMetadataLoader;
-  readonly tabWorkspaceMigration: TabWorkspaceMigrationCoordinator;
+  readonly projects: ProjectService;
+  /**
+   * The runtime reconciliation startup deferred until the default WSL distro is known; null when nothing was
+   * deferred. Rejects when its settings save fails.
+   */
+  readonly deferredReconciliation: Promise<void> | null;
 }
 
 /**
  * Loads persisted settings and session metadata into complete application domains:
- * settings normalization, metadata adoption and model recovery, runtime
- * reconciliation, and pending provider-session invalidation.
+ * settings normalization, metadata adoption and model recovery, and runtime
+ * reconciliation.
  */
 export async function startApplication(options: ApplicationStartupOptions): Promise<ApplicationDomains> {
   const { plugin, providers, providerSettings } = options;
   const workspace = plugin.app.workspace;
   const storage = new SharedStorageService(plugin, options.defaultSettings);
-  const tabWorkspaceMigration = new TabWorkspaceMigrationCoordinator(
-    storage,
-    workspace,
-    value => options.isChatView(value),
-  );
-  const { claudian } = await storage.initialize();
+  // Projects load before any chat turn can resolve a member's project.
+  const [{ claudian }, loadedProjects] = await Promise.all([
+    storage.initialize(),
+    storage.projects.load(),
+  ]);
+  StartupProfiler.recordCount('project-count', loadedProjects.records.length);
+  StartupProfiler.recordCount('invalid-project-count', loadedProjects.invalidCount);
   const settings: ClaudianSettings = {
     ...structuredClone(options.defaultSettings),
     ...claudian,
@@ -105,6 +107,10 @@ export async function startApplication(options: ApplicationStartupOptions): Prom
   );
   const chatModelSelection = new ChatModelSelectionCoordinator(settingsCoordinator);
   const pinnedLinkedContentPaths = new PinnedLinkedContentPathCoordinator(settingsCoordinator);
+  const projects = new ProjectService(loadedProjects.records, {
+    store: storage.projects,
+    memory: storage.getAdapter(),
+  });
   const conversationRepository = new ConversationRepository({
     providers,
     providerSettings,
@@ -113,99 +119,48 @@ export async function startApplication(options: ApplicationStartupOptions): Prom
     getVaultPath: () => getVaultPath(plugin.app),
     persistence: storage.conversationPersistence,
     onConversationDeleted: conversationId => options.onConversationDeleted(conversationId),
+    projects,
   });
-  const runtimeSettings: RuntimeSettingsCoordinator = new RuntimeSettingsCoordinator({
+  const runtimeSettings = new RuntimeSettingsCoordinator({
     settings: settingsCoordinator,
-    conversations: conversationRepository,
     getSettings: () => settings,
-    // Consulted only by post-startup commits, after the loader below exists.
-    canCompleteInvalidations: (): boolean => sessionMetadata.hasLoadedAll && !options.isUnloading(),
+    getVaultPath: () => getVaultPath(plugin.app),
   });
-  const sessionMetadata: SessionMetadataLoader = new SessionMetadataLoader({
+  const sessionMetadata = new SessionMetadataLoader({
     sessions: storage.sessions,
     conversations: conversationRepository,
-    providerSettings,
-    runtimeSettings,
     isUnloading: () => options.isUnloading(),
-    whenLayoutReady: (callback) => {
-      if (typeof workspace.onLayoutReady === 'function') {
-        workspace.onLayoutReady(callback);
-      } else {
-        callback();
-      }
-    },
+    whenLayoutReady: callback => workspace.onLayoutReady(callback),
     onConversationListChanged: () => options.onConversationListChanged(),
     onAllMetadataLoaded: () => options.onAllMetadataLoaded(),
   });
   const nativeSessionArchives = new NativeSessionArchiveSync({
-    getConversation: id => conversationRepository.getSync(id),
+    getConversation: id => conversationRepository.getMetadataSync(id),
     getSessionArchive: providerId => options.getSessionArchive(providerId),
     onFailure: (providerId, error) => {
       const reason = error instanceof Error ? error.message : String(error);
-      new Notice(`${providers.getProviderDisplayName(providerId)} could not archive or restore its sessions: ${reason}`);
+      new Notice(t('chat.lifecycleFeedback.nativeFailure', {
+        provider: providers.getProviderDisplayName(providerId),
+        reason,
+      }));
     },
   });
   const conversations = new ConversationService({
     repository: conversationRepository,
+    projects,
     sessionMetadata,
     pinnedLinkedContentPaths,
     nativeSessionArchives,
     onConversationListChanged: () => options.onConversationListChanged(),
   });
 
-  const didNormalizePendingSessionInvalidations = runtimeSettings.syncPendingSessionInvalidations();
   const didNormalizeProviderSelection = providerSettings.normalizeProviderSelection(settings);
-  const didNormalizeModelVariants = providerSettings.normalizeAllModelVariants(settings);
+  const didNormalizeModelVariants = providerSettings.normalizeAllModelVariants(settings, { vaultPath: getVaultPath(plugin.app) });
 
-  const deferRemainingMetadata = options.deferNonRestoredSessionMetadata;
-  const initialMetadataScan = deferRemainingMetadata
-    ? {
-        records: [],
-        complete: false,
-        invalidMetadataCount: 0,
-      }
-    : await StartupProfiler.runAsync(
-        'session-metadata-load',
-        () => sessionMetadata.readInitialMetadata(),
-      );
-  const initialModelRecoverySources = initialMetadataScan.records.map(({ metadata }) => (
-    sessionMetadata.createShell(metadata)
-  ));
-  const initialEntries = initialMetadataScan.records.map(({ metadata, needsMigration, source }) => ({
-    conversation: sessionMetadata.createShell(metadata),
-    needsMigration,
-    source,
-  }));
-  StartupProfiler.recordCount('initial-session-metadata-count', initialEntries.length);
-  StartupProfiler.recordCount('session-metadata-count', initialEntries.length);
-  StartupProfiler.recordCount(
-    'invalid-session-metadata-count',
-    initialMetadataScan.invalidMetadataCount,
-  );
-  await conversationRepository.adoptMetadataConversations(initialEntries);
-  conversationRepository.registerHistoricalModelRecoverySources(
-    initialModelRecoverySources,
-  );
-  if (initialMetadataScan.complete) {
-    const recoveredModels = await conversationRepository.recoverMissingSelectedModels();
-    StartupProfiler.recordCount(
-      'recovered-session-model-count',
-      recoveredModels.length,
-    );
-  }
   setLocale(settings.locale as Locale);
 
-  const reconciliation = runtimeSettings.reconcile();
-  runtimeSettings.markPendingSessionInvalidations(
-    settings,
-    reconciliation.sessionInvalidationProviderIds,
-  );
-  const pendingInvalidatedConversations = conversationRepository.invalidateProviderSessions(
-    runtimeSettings.getPendingProviderIds(),
-  );
-  const completedInvalidationGenerations = initialMetadataScan.complete
-    ? new Map(runtimeSettings.getPendingGenerations())
-    : new Map<ProviderId, number>();
+  // A disabled provider's fingerprint is reconciled by its next runtime-settings commit or startup.
+  const reconciliation = runtimeSettings.reconcile(providers.getEnabledProviderIds(settings));
 
   providerSettings.projectActiveProviderState(settings);
 
@@ -213,18 +168,14 @@ export async function startApplication(options: ApplicationStartupOptions): Prom
     reconciliation.changed
     || didNormalizeModelVariants
     || didNormalizeProviderSelection
-    || didNormalizePendingSessionInvalidations
   ) {
     await settingsCoordinator.persistCurrent();
   }
-
-  const conversationsToSave = new Set([
-    ...reconciliation.invalidatedConversations,
-    ...pendingInvalidatedConversations,
-  ]);
-  await conversationRepository.persistConversations(Array.from(conversationsToSave));
-  await runtimeSettings.completePendingSessionInvalidations(completedInvalidationGenerations);
-  sessionMetadata.finishStartup(initialMetadataScan.complete, deferRemainingMetadata);
+  // Settles after load, off the load path; a failed save keeps the stored fingerprints for the next startup.
+  const deferredReconciliation = reconciliation.deferredProviderIds.length > 0
+    ? runtimeSettings.reconcileDeferred(reconciliation.deferredProviderIds, () => options.isUnloading())
+    : null;
+  void deferredReconciliation?.catch(() => undefined);
 
   return {
     storage,
@@ -235,6 +186,7 @@ export async function startApplication(options: ApplicationStartupOptions): Prom
     nativeSessionArchives,
     runtimeSettings,
     sessionMetadata,
-    tabWorkspaceMigration,
+    projects,
+    deferredReconciliation,
   };
 }

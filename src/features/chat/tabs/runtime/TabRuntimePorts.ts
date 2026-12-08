@@ -1,4 +1,5 @@
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
+import type { TranscriptFollow } from '@/features/chat/rendering/TranscriptFollow';
 import type { ChatState } from '@/features/chat/state/ChatState';
 import type { TabComposerPort, TabLinkedContentPort, TabPlacementPort, TabTranscriptPlacement } from '@/features/chat/tabs/ChatTab';
 import type { TabRuntimeControllerBundle } from '@/features/chat/tabs/runtime/TabRuntimeConstruction';
@@ -12,39 +13,37 @@ export interface TabRuntimePorts {
   readonly placement: TabPlacementPort;
   readonly zenPresentation: ZenPresentationPort;
   refreshProviderControls(): void;
-  refreshMessageTimestamps(): void;
 }
 
 /** Builds the host-view surface of a tab over its assembled UI, DOM, and controllers. */
 export function buildTabRuntimePorts(
   dom: TabDOMElements,
   ui: TabUIComponents,
-  controllerBundle: TabRuntimeControllerBundle,
+  controllerBundle: Pick<TabRuntimeControllerBundle, 'controllers' | 'renderer'>,
   plugin: ChatFeatureHost,
   getRuntime: () => AssembledTabRuntime,
 ): TabRuntimePorts {
   const { controllers, renderer } = controllerBundle;
   return {
-    zenPresentation: createTabZenPresentation(() => getRuntime().state, dom.messagesEl),
+    zenPresentation: createTabZenPresentation(() => getRuntime().state, dom.messagesEl, renderer.follow),
     composer: createTabComposerPort(dom.inputEl, ui),
     linkedContent: ui.linkedContentController,
-    placement: createTabPlacementPort(
-      dom,
-      hostEl => controllers.sideChatController.setCollapsedHost(hostEl),
-    ),
+    placement: createTabPlacementPort(dom, {
+      setChipHost: (hostEl) => {
+        controllers.sideChatController.setCollapsedHost(hostEl);
+        controllers.backgroundTasks.setChipHost(hostEl);
+      },
+      setBackgroundTasksPanelHost: hostEl => controllers.backgroundTasks.setPanelHost(hostEl),
+      setBackgroundTasksPresented: presented => controllers.backgroundTasks.setPresented(presented),
+      setFullHeightHost: hostEl => controllers.fullHeight.setHost(hostEl),
+    }),
     refreshProviderControls: () => {
-      refreshTabContextUsage(getRuntime(), plugin);
+      refreshTabContextUsage(getRuntime());
       ui.modelSelector.updateDisplay();
       ui.modelSelector.renderOptions();
-      ui.modeSelector.updateDisplay();
-      ui.modeSelector.renderOptions();
       ui.effortSelector.updateDisplay();
       ui.permissionToggle.updateDisplay();
       ui.serviceTierToggle.updateDisplay();
-    },
-    refreshMessageTimestamps: () => {
-      renderer.refreshMessageTimestamps();
-      controllers.sideChatController.runtime?.renderer.refreshMessageTimestamps();
     },
   };
 }
@@ -52,7 +51,7 @@ export function buildTabRuntimePorts(
 /** Composer operations over a tab's own input and toolbar controls. */
 export function createTabComposerPort(
   inputEl: TabDOMElements['inputEl'],
-  ui: Pick<TabUIComponents, 'toolbarMenus' | 'composerDropdown' | 'fileContextManager'>,
+  ui: Pick<TabUIComponents, 'toolbarMenus' | 'composerDropdown' | 'fileContextManager' | 'projectChip'>,
 ): TabComposerPort {
   let previousFocus: HTMLElement | null = null;
   const isFocused = () => inputEl.contains(inputEl.ownerDocument.activeElement);
@@ -88,17 +87,18 @@ export function createTabComposerPort(
     closeOpenMenu: () => ui.toolbarMenus.closeOpenMenu(),
     dismissDropdownFor: (target) => {
       const dropdown = ui.composerDropdown;
-      if (!dropdown.containsElement(target as Node) && target !== inputEl) dropdown.hide();
+      if (!dropdown.containsElement(target as Node) && !inputEl.contains(target as Node)) dropdown.hide();
     },
     setHiddenCommands: commands => ui.composerDropdown.setHiddenCommands(commands),
     invalidateSessionMentions: () => ui.fileContextManager.getMentionSource().invalidate(),
+    refreshProject: () => ui.projectChip.refresh(),
   };
 }
 
 /** Placement over a tab's own composer and transcript nodes; nothing is rebuilt or cloned. */
 export function createTabPlacementPort(
   dom: Pick<TabDOMElements, 'contentEl' | 'inputComposerEl' | 'messagesWrapperEl' | 'inputEl'>,
-  setSideChatChipHost: (hostEl: HTMLElement | null) => void,
+  hosts: Pick<TabPlacementPort, 'setChipHost' | 'setBackgroundTasksPanelHost' | 'setBackgroundTasksPresented' | 'setFullHeightHost'>,
 ): TabPlacementPort {
   const { contentEl, inputComposerEl: composerEl, messagesWrapperEl: transcriptEl } = dom;
   return {
@@ -122,27 +122,21 @@ export function createTabPlacementPort(
         restore: () => anchorEl.replaceWith(transcriptEl),
       };
     },
-    setSideChatChipHost,
+    ...hosts,
   };
 }
 
-/** Keeps scroll mutation with the tab while zen can relocate its transcript. */
+/** Keeps scroll mutation with the tab's follow owner while zen can relocate its transcript. */
 function createTabZenPresentation(
   getState: () => ChatState,
   messagesEl: HTMLElement,
+  follow: TranscriptFollow,
 ): ZenPresentationPort {
-  const captureScroll = () => ({ top: getState().readingScrollTop, follow: getState().autoScrollEnabled });
   return {
     get state() { return getState(); },
     get window() { return messagesEl.ownerDocument.defaultView; },
     subscribeActivity: listener => getState().subscribeActivity(listener),
-    captureScroll,
-    restoreScroll: (snapshot = captureScroll()) => {
-      const state = getState();
-      messagesEl.scrollTop = snapshot.follow ? messagesEl.scrollHeight : snapshot.top;
-      state.readingScrollTop = snapshot.top;
-      // Relocation can emit geometry-only events; retain the reader's captured intent.
-      if (state.autoScrollEnabled !== snapshot.follow) state.autoScrollEnabled = snapshot.follow;
-    },
+    captureScroll: () => follow.capture(),
+    restoreScroll: snapshot => follow.restore(snapshot),
   };
 }

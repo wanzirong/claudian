@@ -1,10 +1,13 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 
+import type { ExecutionTarget } from '@/core/process/execution-target/types';
+
 import type {
   ProviderAssistantMessageStartedEvent,
   ProviderCitationsEvent,
   ProviderContextCompactedEvent,
   ProviderNoticeEvent,
+  ProviderStopHookEvent,
   ProviderTextDeltaEvent,
   ProviderThinkingDeltaEvent,
   ProviderToolCompletedEvent,
@@ -16,7 +19,8 @@ import type {
 } from '../../../core/execution';
 import type { TurnStats, UsageInfo } from '../../../core/types';
 import { createTurnStats } from '../../../core/types';
-import { ClaudeTaskToolNormalizer } from '../normalization/ClaudeTaskToolNormalizer';
+import { mapClaudeToolInputPaths, mapClaudeToolResultPaths } from '../normalization/claudePaths';
+import { normalizeClaudeSessionToolName } from '../normalization/claudeSessionToolNames';
 import { normalizeClaudeToolResultDetails } from '../normalization/claudeToolResultDetails';
 import type {
   ClaudeAsyncSubagentCompletionEvent,
@@ -45,6 +49,7 @@ export type ClaudeNormalizedOutputEvent = WithoutScope<
   | ProviderToolCompletedEvent
   | ProviderUsageUpdatedEvent
   | ProviderContextCompactedEvent
+  | ProviderStopHookEvent
   | ProviderNoticeEvent
 >;
 
@@ -95,7 +100,6 @@ interface ToolIdentity {
 
 interface NormalizationState {
   readonly streamState: ReturnType<typeof createTransformStreamState>;
-  readonly taskToolNormalizer: ClaudeTaskToolNormalizer;
   readonly usageState: ReturnType<typeof createTransformUsageState>;
   readonly toolScopes: Map<string, ToolIdentity>;
   /** Shared tool name of each started tool call. */
@@ -120,6 +124,7 @@ export class ClaudeExecutionEventNormalizer {
     message: SDKMessage,
     channel: ClaudeExecutionEventChannel,
     options: {
+      readonly executionTarget?: ExecutionTarget;
       readonly intendedModel?: string;
       readonly reportedContextWindow?: number;
     } = {},
@@ -148,9 +153,7 @@ export class ClaudeExecutionEventNormalizer {
           normalized.push({ type: 'native_error', message: event.content });
           break;
         default:
-          for (const chunk of normalizeTaskToolChunk(event, state.taskToolNormalizer)) {
-            this.#normalizeOutputChunk(message, chunk, state, normalized);
-          }
+          this.#normalizeOutputChunk(message, event, state, normalized);
       }
     }
 
@@ -164,7 +167,17 @@ export class ClaudeExecutionEventNormalizer {
       normalized.push({ type: 'result', turnStats: message.subtype === 'success' && !message.is_error
         ? createTurnStats(message.usage?.output_tokens, message.duration_ms) : undefined });
     }
-    return normalized;
+    return normalized.map(item => {
+      if (item.type !== 'output') return item;
+      const event = item.event;
+      if (event.type === 'tool_started') return { ...item, event: {
+        ...event, input: mapClaudeToolInputPaths(event.name, event.input, options.executionTarget),
+      } };
+      if (event.type === 'tool_completed' && event.resultDetails) return { ...item, event: {
+        ...event, resultDetails: mapClaudeToolResultPaths(event.resultDetails, options.executionTarget),
+      } };
+      return item;
+    });
   }
 
   updateContextWindow(
@@ -203,7 +216,6 @@ export class ClaudeExecutionEventNormalizer {
   reset(channel: ClaudeExecutionEventChannel): void {
     const state = this.states[channel];
     state.streamState.clearAll();
-    state.taskToolNormalizer.reset();
     state.usageState.clear();
     state.toolScopes.clear();
     state.toolNames.clear();
@@ -279,7 +291,6 @@ export class ClaudeExecutionEventNormalizer {
 function createNormalizationState(): NormalizationState {
   return {
     streamState: createTransformStreamState(),
-    taskToolNormalizer: new ClaudeTaskToolNormalizer(),
     usageState: createTransformUsageState(),
     toolScopes: new Map(),
     toolNames: new Map(),
@@ -289,46 +300,6 @@ function createNormalizationState(): NormalizationState {
     sawStreamText: false,
     sawStreamThinking: false,
   };
-}
-
-function normalizeTaskToolChunk(
-  chunk: ClaudeOutputChunk,
-  normalizer: ClaudeTaskToolNormalizer,
-): ClaudeOutputChunk[] {
-  if (chunk.type === 'tool_use') {
-    const normalized = normalizer.normalizeToolUse(chunk.id, chunk.name, chunk.input);
-    if (!normalized) return [chunk];
-    return [{
-      ...chunk,
-      name: normalized.name,
-      input: normalized.input,
-      providerPayload: normalized.providerPayload,
-    }];
-  }
-
-  if (chunk.type === 'tool_result') {
-    const normalized = normalizer.normalizeToolResult(
-      chunk.id,
-      chunk.toolUseResult,
-      {
-        fallbackContent: chunk.content,
-        isError: chunk.isError,
-      },
-    );
-    if (!normalized) return [chunk];
-    return [
-      {
-        type: 'tool_use',
-        id: chunk.id,
-        name: normalized.name,
-        input: normalized.input,
-        providerPayload: normalized.providerPayload,
-      },
-      chunk,
-    ];
-  }
-
-  return [chunk];
 }
 
 function toOutputEvent(
@@ -362,6 +333,8 @@ function toOutputEvent(
       return {
         type: 'context_compacted',
       };
+    case 'stop_hook':
+      return { type: 'stop_hook', content: chunk.content };
   }
 }
 
@@ -395,11 +368,10 @@ function normalizeToolStarted(
     type: 'tool_started',
     toolCallId: chunk.id,
     ...identity,
-    name: chunk.name,
+    name: normalizeClaudeSessionToolName(chunk.name),
     input: chunk.input,
-    ...('providerPayload' in chunk && chunk.providerPayload
-      ? { providerPayload: chunk.providerPayload }
-      : {}),
+    ...(normalizeClaudeSessionToolName(chunk.name) !== chunk.name
+      ? { providerPayload: { rawName: chunk.name } } : {}),
   };
 }
 
@@ -422,10 +394,9 @@ function normalizeToolCompleted(
       : { toolScope: { kind: 'main' as const } }
   );
   const resultDetails = normalizeClaudeToolResultDetails(chunk.toolUseResult);
-  const providerPayload = chunk.providerPayload
-    ?? (chunk.toolUseResult !== undefined && carriesTaskResult(state.toolNames.get(chunk.id))
-      ? { rawOutput: chunk.toolUseResult }
-      : undefined);
+  const providerPayload = chunk.toolUseResult !== undefined && carriesTaskResult(state.toolNames.get(chunk.id))
+    ? { rawOutput: chunk.toolUseResult }
+    : undefined;
   return {
     type: 'tool_completed',
     toolCallId: chunk.id,

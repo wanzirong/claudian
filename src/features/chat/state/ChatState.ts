@@ -1,5 +1,7 @@
-import type { UsageInfo } from '@/core/types';
+import type { ToolCallInfo, UsageInfo } from '@/core/types';
 import { cleanupThinkingBlock } from '@/features/chat/rendering/ThinkingBlockRenderer';
+import { ResponseModel } from '@/features/chat/state/ResponseModel';
+import { SessionAttention } from '@/features/chat/state/SessionAttention';
 import type {
   ChatActivity,
   ChatMessage,
@@ -7,13 +9,14 @@ import type {
   ChatStateData,
   PendingToolCall,
   QueuedMessage,
+  StreamingThinkingBlock,
   TabAttention,
   TabReviewOutcome,
   ThinkingBlockState,
+  TurnActivity,
   WriteEditState,
 } from '@/features/chat/state/types';
 import { mergeReportedUsage } from '@/features/chat/state/usageInfo';
-import type { TurnActivity } from '@/features/chat/turns/TurnCoordinator';
 
 /** Presentation without a foreground turn owner, such as replayed background output. */
 const NO_TURN_ACTIVITY: TurnActivity = Object.freeze({
@@ -26,47 +29,43 @@ const NO_TURN_ACTIVITY: TurnActivity = Object.freeze({
 function createInitialState(): ChatStateData {
   return {
     messages: [],
-    isResettingToNewChat: false,
-    isSwitchingConversation: false,
     isRewinding: false,
-    hasPendingConversationSave: false,
     currentConversationId: null,
     queuedMessage: null,
     currentContentEl: null,
     currentTextEl: null,
-    currentTextContent: '',
     currentThinkingState: null,
-    thinkingEl: null,
     queueIndicatorEl: null,
-    thinkingIndicatorTimeout: null,
     toolCallElements: new Map(),
     writeEditStates: new Map(),
     pendingTools: new Map(),
     usage: null,
-    attention: null,
-    autoScrollEnabled: true, // Default; controllers will override based on settings
-    responseStartTime: null,
-    flavorTimerInterval: null,
   };
 }
 
+interface IndexedToolCall {
+  readonly message: ChatMessage;
+  readonly toolCall: ToolCallInfo;
+}
+
 export class ChatState {
+  readonly response = new ResponseModel();
   private state: ChatStateData;
   private _callbacks: ChatStateCallbacks;
-  private readonly pendingActionIds = new Set<string>();
-  private pendingReview: {
-    outcome: TabReviewOutcome;
-    since: number;
-  } | null = null;
+  private readonly subscriptions: Array<() => void> = [];
   /** Null derives activity from the latest message after transcript changes. */
   #activity: ChatActivity | null = null;
   #waitingStatus: string | null = null;
   readonly #activityListeners = new Set<() => void>();
-  /** Last transcript scroll offset seen while laid out; a hidden scroller reports zero. */
-  readingScrollTop = 0;
-  private thinkingIndicatorTimeoutWindow: Window | null = null;
-  private flavorTimerIntervalWindow: Window | null = null;
+  /**
+   * The transcript's calls by id, the first in transcript order winning, derived from `messages`.
+   * Replacing messages drops it; a miss rebuilds it, which takes in calls a stream appended to a
+   * message since. Streams edit a call in place rather than swap its record, so a hit stays current.
+   */
+  #toolCalls: Map<string, IndexedToolCall> | null = null;
 
+  #conversationRevision = 0;
+  #savedConversationRevision = 0;
   #wasStreaming = false;
   #queuedMessageClaimed = false;
   #transitionWriterClaimed = false;
@@ -76,10 +75,20 @@ export class ChatState {
     private readonly conversationIdentity?: { get(): string | null; set(id: string | null): void },
     /** The single owner of foreground turn state; presentation only derives from it. */
     private readonly turnActivity: TurnActivity = NO_TURN_ACTIVITY,
+    private readonly sessionAttention = new SessionAttention(),
   ) {
     this.state = createInitialState();
     this._callbacks = callbacks;
-    turnActivity.subscribe(() => this.#onTurnActivityChanged());
+    this.subscriptions.push(turnActivity.subscribe(() => this.#onTurnActivityChanged()));
+    this.subscriptions.push(sessionAttention.subscribe(() => {
+      this._callbacks.onAttentionChanged?.(sessionAttention.attention);
+      this.#notifyActivity();
+    }));
+  }
+
+  /** A private response cursor for concurrently rendered output; it reads this session's attention, never a copy. */
+  createResponseState(callbacks: ChatStateCallbacks): ChatState {
+    return new ChatState(callbacks, undefined, NO_TURN_ACTIVITY, this.sessionAttention);
   }
 
   // ============================================
@@ -92,7 +101,26 @@ export class ChatState {
 
   set messages(value: ChatMessage[]) {
     this.state.messages = value;
+    this.#toolCalls = null;
     this.#resetActivity();
+    this._callbacks.onMessagesReplaced?.();
+  }
+
+  /**
+   * A transcript call by id, without walking the transcript once it is indexed. Transcript replacement and
+   * truncation drop the index; a call its message no longer lists, replaced or removed in place, re-indexes.
+   */
+  findToolCall(id: string): ToolCallInfo | undefined {
+    const indexed = this.#toolCalls?.get(id);
+    if (indexed?.message.toolCalls?.includes(indexed.toolCall)) return indexed.toolCall;
+    const toolCalls = new Map<string, IndexedToolCall>();
+    for (const message of this.state.messages) {
+      for (const toolCall of message.toolCalls ?? []) {
+        if (!toolCalls.has(toolCall.id)) toolCalls.set(toolCall.id, { message, toolCall });
+      }
+    }
+    this.#toolCalls = toolCalls;
+    return toolCalls.get(id)?.toolCall;
   }
 
   get lastMessage(): ChatMessage | null {
@@ -108,7 +136,9 @@ export class ChatState {
 
   clearMessages(): void {
     this.state.messages = [];
+    this.#toolCalls = null;
     this.#resetActivity();
+    this._callbacks.onMessagesReplaced?.();
   }
 
   truncateAt(messageId: string): number {
@@ -116,7 +146,9 @@ export class ChatState {
     if (idx === -1) return 0;
     const removed = this.state.messages.length - idx;
     this.state.messages = this.state.messages.slice(0, idx);
+    this.#toolCalls = null;
     this.#resetActivity();
+    this._callbacks.onMessagesReplaced?.();
     return removed;
   }
 
@@ -169,20 +201,12 @@ export class ChatState {
     return this.turnActivity.streamGeneration;
   }
 
-  get isResettingToNewChat(): boolean {
-    return this.state.isResettingToNewChat;
-  }
-
-  get isSwitchingConversation(): boolean {
-    return this.state.isSwitchingConversation;
-  }
-
   get isRewinding(): boolean {
     return this.state.isRewinding;
   }
 
   /** ConversationController is the only writer of navigation transition state. */
-  claimTransitionWriter(): (key: 'isResettingToNewChat' | 'isSwitchingConversation' | 'isRewinding', value: boolean) => void {
+  claimTransitionWriter(): (key: 'isRewinding', value: boolean) => void {
     if (this.#transitionWriterClaimed) throw new Error('Conversation transitions already have an owner.');
     this.#transitionWriterClaimed = true;
     return (key, value) => {
@@ -191,12 +215,28 @@ export class ChatState {
     };
   }
 
+  /** Local tab state is ahead of persisted conversation metadata. */
   get hasPendingConversationSave(): boolean {
-    return this.state.hasPendingConversationSave;
+    return this.#conversationRevision !== this.#savedConversationRevision;
   }
 
-  set hasPendingConversationSave(value: boolean) {
-    this.state.hasPendingConversationSave = value;
+  markConversationDirty(): void {
+    this.#conversationRevision += 1;
+  }
+
+  /** The revision a save's snapshot covers; capture it before reading the state to write. */
+  get conversationRevision(): number {
+    return this.#conversationRevision;
+  }
+
+  /** Clears pending changes up to `revision`; later changes stay pending for the next save. */
+  markConversationSaved(revision: number): void {
+    this.#savedConversationRevision = Math.max(this.#savedConversationRevision, revision);
+  }
+
+  /** The tab state now matches storage, such as after loading or resetting it. */
+  discardPendingConversationSave(): void {
+    this.#savedConversationRevision = this.#conversationRevision;
   }
 
   // ============================================
@@ -249,11 +289,19 @@ export class ChatState {
   }
 
   get currentTextContent(): string {
-    return this.state.currentTextContent;
+    return this.response.text;
   }
 
   set currentTextContent(value: string) {
-    this.state.currentTextContent = value;
+    this.response.text = value;
+  }
+
+  get currentThinkingBlock(): StreamingThinkingBlock | null {
+    return this.response.thinking;
+  }
+
+  set currentThinkingBlock(value: StreamingThinkingBlock | null) {
+    this.response.thinking = value;
   }
 
   get currentThinkingState(): ThinkingBlockState | null {
@@ -264,24 +312,12 @@ export class ChatState {
     this.state.currentThinkingState = value;
   }
 
-  get thinkingEl(): HTMLElement | null {
-    return this.state.thinkingEl;
-  }
-
-  set thinkingEl(value: HTMLElement | null) {
-    this.state.thinkingEl = value;
-  }
-
   get queueIndicatorEl(): HTMLElement | null {
     return this.state.queueIndicatorEl;
   }
 
   set queueIndicatorEl(value: HTMLElement | null) {
     this.state.queueIndicatorEl = value;
-  }
-
-  get thinkingIndicatorTimeout(): number | null {
-    return this.state.thinkingIndicatorTimeout;
   }
 
   // ============================================
@@ -321,139 +357,56 @@ export class ChatState {
   // Runtime-only Attention State
   // ============================================
 
-  get attention(): TabAttention {
-    return this.state.attention;
-  }
-
-  get requiresAction(): boolean {
-    return this.state.attention?.kind === 'action-required';
-  }
-
-  beginActionRequired(interactionId: string): void {
-    if (this.pendingActionIds.has(interactionId)) return;
-
-    this.pendingActionIds.add(interactionId);
-    if (this.state.attention?.kind === 'review' && this.pendingReview === null) {
-      this.pendingReview = {
-        outcome: this.state.attention.outcome,
-        since: this.state.attention.since,
-      };
-    }
-    if (!this.requiresAction) {
-      this.#setAttention({ kind: 'action-required', since: Date.now() });
-    }
-  }
-
-  endActionRequired(interactionId: string): void {
-    if (!this.pendingActionIds.delete(interactionId)) return;
-    if (this.pendingActionIds.size === 0 && this.requiresAction) {
-      const review = this.pendingReview;
-      this.pendingReview = null;
-      this.#setAttention(review === null
-        ? null
-        : { kind: 'review', ...review });
-    }
-  }
-
-  markReviewRequired(outcome: TabReviewOutcome = 'completed'): void {
-    if (this.state.attention?.kind === 'review') {
-      if (this.state.attention.outcome === 'error' || outcome === 'completed') return;
-      this.#setAttention({
-        kind: 'review',
-        outcome: 'error',
-        since: this.state.attention.since,
-      });
-      return;
-    }
-    if (this.requiresAction) {
-      if (this.pendingReview === null) {
-        this.pendingReview = { outcome, since: Date.now() };
-      } else if (outcome === 'error') {
-        this.pendingReview.outcome = 'error';
-      }
-      return;
-    }
-    this.#setAttention({ kind: 'review', outcome, since: Date.now() });
-  }
-
-  acknowledgeReview(): void {
-    this.pendingReview = null;
-    if (this.state.attention?.kind === 'review') {
-      this.#setAttention(null);
-    }
-  }
-
-  // ============================================
-  // Auto-Scroll Control
-  // ============================================
-
-  get autoScrollEnabled(): boolean {
-    return this.state.autoScrollEnabled;
-  }
-
-  set autoScrollEnabled(value: boolean) {
-    const changed = this.state.autoScrollEnabled !== value;
-    this.state.autoScrollEnabled = value;
-    if (changed) {
-      this._callbacks.onAutoScrollChanged?.(value);
-    }
-  }
+  get attention(): TabAttention { return this.sessionAttention.attention; }
+  get requiresAction(): boolean { return this.sessionAttention.requiresAction; }
+  get reviewEpoch(): number { return this.sessionAttention.reviewEpoch; }
+  setActionRequired(required: boolean): void { this.sessionAttention.setActionRequired(required); }
+  markReviewRequired(outcome: TabReviewOutcome = 'completed'): void { this.sessionAttention.markReviewRequired(outcome); }
+  acknowledgeReview(): void { this.sessionAttention.acknowledgeReview(); }
 
   // ============================================
   // Response Timer State
   // ============================================
 
   get responseStartTime(): number | null {
-    return this.state.responseStartTime;
+    return this.response.startedAt;
   }
 
   set responseStartTime(value: number | null) {
-    this.state.responseStartTime = value;
-  }
-
-  get flavorTimerInterval(): number | null {
-    return this.state.flavorTimerInterval;
+    this.response.startedAt = value;
   }
 
   // ============================================
   // Reset Methods
   // ============================================
 
+  dispose(): void {
+    this.detachPresentation();
+    for (const unsubscribe of this.subscriptions.splice(0)) unsubscribe();
+    this.#activityListeners.clear();
+  }
+
+  /** Releases the current view without ending or discarding an open response. */
+  detachPresentation(): void {
+    cleanupThinkingBlock(this.currentThinkingState);
+    this.currentContentEl = null;
+    this.currentTextEl = null;
+    this.currentThinkingState = null;
+    this.queueIndicatorEl = null;
+    this.toolCallElements.clear();
+    this.writeEditStates.clear();
+    this.pendingTools.clear();
+  }
+
   resetStreamingPresentation(): void {
+    this.response.reset();
     cleanupThinkingBlock(this.currentThinkingState);
     this.currentContentEl = null;
     this.currentTextEl = null;
     this.currentTextContent = '';
+    this.currentThinkingBlock = null;
     this.currentThinkingState = null;
     this.responseStartTime = null;
-  }
-
-  setThinkingIndicatorTimeout(value: number | null, ownerWindow: Window | null): void {
-    this.state.thinkingIndicatorTimeout = value;
-    this.thinkingIndicatorTimeoutWindow = value === null ? null : ownerWindow;
-  }
-
-  clearThinkingIndicatorTimeout(fallbackWindow: Window | null = null): void {
-    if (this.state.thinkingIndicatorTimeout) {
-      const ownerWindow = this.thinkingIndicatorTimeoutWindow ?? fallbackWindow ?? this.#getDefaultTimerWindow();
-      ownerWindow?.clearTimeout(this.state.thinkingIndicatorTimeout);
-      this.state.thinkingIndicatorTimeout = null;
-      this.thinkingIndicatorTimeoutWindow = null;
-    }
-  }
-
-  setFlavorTimerInterval(value: number | null, ownerWindow: Window | null): void {
-    this.state.flavorTimerInterval = value;
-    this.flavorTimerIntervalWindow = value === null ? null : ownerWindow;
-  }
-
-  clearFlavorTimerInterval(): void {
-    if (this.state.flavorTimerInterval) {
-      const ownerWindow = this.flavorTimerIntervalWindow ?? this.#getDefaultTimerWindow();
-      ownerWindow?.clearInterval(this.state.flavorTimerInterval);
-      this.state.flavorTimerInterval = null;
-      this.flavorTimerIntervalWindow = null;
-    }
   }
 
   #onTurnActivityChanged(): void {
@@ -473,27 +426,4 @@ export class ChatState {
     for (const listener of this.#activityListeners) listener();
   }
 
-  #getDefaultTimerWindow(): Window | null {
-    return typeof window === 'undefined' ? null : window;
-  }
-
-  #setAttention(attention: TabAttention): void {
-    const current = this.state.attention;
-    if (
-      current === attention
-      || (current !== null
-        && attention !== null
-        && current.kind === attention.kind
-        && current.since === attention.since
-        && (current.kind !== 'review'
-          || attention.kind !== 'review'
-          || current.outcome === attention.outcome))
-    ) {
-      return;
-    }
-
-    this.state.attention = attention;
-    this._callbacks.onAttentionChanged?.(attention);
-    this.#notifyActivity();
-  }
 }

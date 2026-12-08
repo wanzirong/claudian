@@ -108,11 +108,7 @@ export const piModelPolicy: ProviderModelPolicy = {
   },
 
   normalizeModelVariant(model: string): string {
-    return decodePiModelId(model) ? model : model;
-  },
-
-  getCustomModelIds(): Set<string> {
-    return new Set<string>();
+    return model;
   },
 };
 
@@ -166,7 +162,6 @@ function getPiDefaultReasoningValue(model: string, settings: Record<string, unkn
 
 function buildModelOption(model: PiDiscoveredModel, alias: string | undefined): ProviderUIOption {
   return {
-    description: `${model.provider} runtime`,
     group: model.provider,
     label: alias ?? model.label,
     value: model.encodedId,

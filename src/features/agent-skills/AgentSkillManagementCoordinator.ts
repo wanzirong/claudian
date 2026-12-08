@@ -29,10 +29,6 @@ export class AgentSkillManagementCoordinator {
     private readonly commands: ClaudeCommandRepository | null = null,
   ) {}
 
-  get root(): string {
-    return this.repository.root;
-  }
-
   get frontmatterPolicy(): SkillFrontmatterPolicy {
     return this.repository.frontmatterPolicy;
   }
@@ -84,8 +80,8 @@ export class AgentSkillManagementCoordinator {
     return this.#completeMutation(value);
   }
 
-  async trashBroken(name: string): Promise<AgentSkillMutationResult<void>> {
-    await this.repository.trashBroken(name);
+  async trashBroken(name: string, expectedRevision: string): Promise<AgentSkillMutationResult<void>> {
+    await this.repository.trashBroken(name, expectedRevision);
     return this.#completeMutation(undefined);
   }
 

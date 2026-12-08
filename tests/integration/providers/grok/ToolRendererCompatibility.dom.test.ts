@@ -1,25 +1,34 @@
-/** @jest-environment jsdom */
-import '@/providers';
+/** @vitest-environment jsdom */
 
+import subagentActivity from '@test/fixtures/providers/grok/runtime/subagent-activity-unified.json';
+import { axe } from '@test/helpers/accessibility';
+import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
+import { createProviderHostFixture } from '@test/helpers/providerRuntimeHost';
+import { legacyGrokCLIBuild } from '@test/helpers/providers/grok/GrokVersionRunner';
+import { parseGrokHistoryContent } from '@test/helpers/providers/grokHistory';
+import { writeGrokCatalog } from '@test/helpers/providers/grokSettings';
 import { testDate } from '@test/helpers/testClock';
 import { fireEvent, within } from '@testing-library/dom';
-import { axe } from 'jest-axe';
 import { Component, Platform } from 'obsidian';
 
 import type { ProviderExecutionEvent, ProviderSessionConfig } from '@/core/execution';
 import type { ProviderHost } from '@/core/providers/ProviderHost';
+import { registerProviderModules } from '@/core/providers/registerProviderModules';
 import { getToolIcon } from '@/core/tools/toolIcons';
 import type { ChatMessage, StreamChunk, ToolCallInfo } from '@/core/types';
 import { MessageRenderer } from '@/features/chat/rendering/MessageRenderer';
 import { providerOutputEventToStreamChunk } from '@/features/chat/rendering/providerOutputChunks';
+import { SubagentManager } from '@/features/chat/rendering/subagents/SubagentManager';
 import { renderStoredToolCall } from '@/features/chat/rendering/tools/ToolCallRenderer';
 import { ChatState } from '@/features/chat/state/ChatState';
-import { SubagentManager } from '@/features/chat/subagents/SubagentManager';
 import { StreamController } from '@/features/chat/turns/StreamController';
+import { t } from '@/i18n/i18n';
 import type { ACPSessionNotification } from '@/providers/acp';
+import { claudeProviderRegistration } from '@/providers/claude/registration';
 import { GrokExecutionBackend, type GrokExecutionNativeConnection } from '@/providers/grok/execution/GrokExecutionBackend';
-import { parseGrokHistoryContent } from '@/providers/grok/history/GrokHistoryStore';
-import { updateCurrentGrokCatalog } from '@/providers/grok/settings';
+import { grokProviderRegistration } from '@/providers/grok/registration';
+
+registerProviderModules([claudeProviderRegistration, grokProviderRegistration]);
 
 HTMLElement.prototype.empty = function () { this.replaceChildren(); };
 HTMLElement.prototype.addClass = function (...classes) { this.classList.add(...classes); };
@@ -40,12 +49,9 @@ let liveEvents: ProviderExecutionEvent[] = [];
 /** Native `session/update` payloads for one tool call, as Grok 1.0.46 emits them (paths sanitized). */
 type NativeToolUpdates = Array<Record<string, unknown>>;
 
-function createGrokHost(): ProviderHost {
-  const host = {
-    getResolvedProviderCliPath: async () => 'grok',
-    settings: { model: 'grok/grok-4', providerConfigs: { grok: { enabled: true, visibleModels: ['grok-4'] } } },
-  } as unknown as ProviderHost;
-  updateCurrentGrokCatalog(host.settings, {
+async function createGrokHost(): Promise<ProviderHost> {
+  const host = (await createProviderHostFixture({ settings: { model: 'grok/grok-4', providerConfigs: { grok: { enabled: true, visibleModels: ['grok-4'] } } }, overrides: { getResolvedProviderCliPath: async () => 'grok' } })).host;
+  writeGrokCatalog(host.settings, {
     defaultModelId: 'grok-4', fingerprint: 'fixture', refreshedAt: 1,
     models: [{ rawId: 'grok-4', displayName: 'Grok 4', supportsReasoning: false, reasoningEfforts: [] }],
   });
@@ -73,19 +79,19 @@ async function restoreLive(updates: NativeToolUpdates): Promise<ToolCallInfo> {
     shutdown: async () => undefined,
   };
   const config: ProviderSessionConfig = {
-    interactionPort: { askUserQuestion: jest.fn(), dismissInteraction: jest.fn(), requestApproval: jest.fn() },
+    interactionPort: { askUserQuestion: vi.fn(), dismissInteraction: vi.fn(), requestApproval: vi.fn() },
     lifecycle: 'persistent',
     nativePersistence: 'enabled',
-    vaultWorkingDirectory: '/workspace',
+    workingDirectory: '/workspace',
   };
-  const session = new GrokExecutionBackend(createGrokHost(), { nativeFactory: { create: () => native } })
+  const session = new GrokExecutionBackend((await createGrokHost()).getRuntimeHost('grok'), { cliBuild: legacyGrokCLIBuild(), nativeFactory: { create: () => native } })
     .createSession(config);
   const output: ProviderExecutionEvent[] = [];
   try {
     for await (const event of session.execute({
       configuration: {
         model: 'grok/grok-4', permissionMode: 'normal', reasoning: null,
-        systemInstructions: { kind: 'explicit', instructions: '' },
+        systemInstructions: { kind: 'explicit', purpose: 'title', instructions: '' },
       },
       input: [{ type: 'text', text: 'run the tool' }],
       signal: new AbortController().signal,
@@ -99,8 +105,8 @@ async function restoreLive(updates: NativeToolUpdates): Promise<ToolCallInfo> {
   const messages = document.body.createDiv();
   const state = new ChatState();
   // Vault refresh after file edits is an Obsidian boundary; this stub keeps it inert.
-  const vault = { adapter: { basePath: '/workspace', list: async () => ({ files: [], folders: [] }) }, getAbstractFileByPath: () => null };
-  const plugin = { app: { vault }, settings: { mediaFolder: '', showMessageTimestamps: false } } as any;
+  const plugin = await createChatFeatureHost({ settings: { mediaFolder: '' } });
+  vi.spyOn(plugin.app.vault.adapter, 'list').mockImplementation(async () => ({ files: [], folders: [] }));
   const renderer = new MessageRenderer(plugin, new Component(), messages);
   const stream = new StreamController({ plugin, state, renderer,
     subagentManager: new SubagentManager(() => undefined), getMessagesEl: () => messages, updateQueueIndicator: () => undefined,
@@ -200,6 +206,22 @@ function mcpLookupUpdates(): NativeToolUpdates {
 }
 
 describe.each(['live', 'history'] as const)('%s Grok tool presentation', mode => {
+  it.each([{}, { rawInput: null, rawOutput: null }])('keeps a prior directory result across a v1 no-change update: %j', update => {
+    return (async () => {
+      const tool = await restore(mode, [
+        { sessionUpdate: 'tool_call', toolCallId: 'ls-null', title: 'list_dir', rawInput: { target_directory: 'notes' } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'ls-null', rawOutput: { type: 'ListDir', Content: { content: '- /workspace/\n  - kept.md', absolute_root_path: '/workspace' } } },
+        { sessionUpdate: 'tool_call_update', toolCallId: 'ls-null', status: 'completed', ...update },
+      ]);
+      const block = renderStoredToolCall(document.body.createDiv(), tool);
+      expand(block, /^LS: notes/);
+      expect(tool.input).toMatchObject({ path: 'notes' });
+      expect(tool.providerPayload).toMatchObject({ rawInput: { target_directory: 'notes' }, rawOutput: { type: 'ListDir' } });
+      expect(lines(block)).toEqual(['- /workspace/', '  - kept.md']);
+      expect((await axe(block)).violations).toEqual([]);
+    })();
+  });
+
   it('shows terminal output without the pre-execution description or ANSI escapes', async () => {
     const plain = 'total 16\ndrwxr-xr-x@ 4 user wheel 128 .\n-rw-r--r--@ 1 user wheel 32 notes.txt\n  0%100% done\n';
     const colored = 'total 16\ndrwxr-xr-x@ 4 user wheel 128 \u001b[34m.\u001b[39;49m\u001b[0m\n-rw-r--r--@ 1 user wheel 32 notes.txt\n\r  0%\r100% done\n';
@@ -316,6 +338,70 @@ describe.each(['live', 'history'] as const)('%s Grok tool presentation', mode =>
     const block = renderStoredToolCall(document.body.createDiv(), tool);
     expand(block, /^Grep: alpha/);
     expect(lines(block)).toEqual(['/workspace/notes.txt:1:alpha', '/workspace/notes.txt:5:alpha beta']);
+  });
+
+  /** Grok Build unified 2.0.13 grep frames, as captured: only `content` mode fills `file_matches`. */
+  function unifiedGrepUpdates(id: string, outputMode: string, rawOutput: Record<string, unknown>): NativeToolUpdates {
+    const tool = { version: 1, name: 'grep', kind: 'search', namespace: 'grok_build', label: 'Search', read_only: true };
+    const rawInput = { pattern: 'export', path: 'src', output_mode: outputMode, '-i': false, offset: 0, multiline: false };
+    return [
+      { sessionUpdate: 'tool_call', toolCallId: id, title: 'grep', rawInput, _meta: { 'x.ai/tool': tool } },
+      { sessionUpdate: 'tool_call_update', toolCallId: id, kind: 'search', title: 'export', locations: [],
+        rawInput: { variant: 'Grep', pattern: 'export', path: 'src', glob: null, output_mode: outputMode, '-i': false, type: null, multiline: false },
+        _meta: { 'x.ai/tool': { ...tool, input: { pattern: 'export', path: 'src' } } } },
+      { sessionUpdate: 'tool_call_update', toolCallId: id, kind: 'search', status: 'completed', title: 'export', rawInput,
+        rawOutput: { type: 'GrepSearch', stderr: [], exit_code: 0, file_matches: [], ...rawOutput }, _meta: { 'x.ai/tool': tool } },
+    ];
+  }
+  const bytes = (text: string) => [...new TextEncoder().encode(text)];
+
+  it.each([
+    ['files_with_matches', './src/a.ts', ['./src/a.ts']],
+    ['count', 'src/b.ts:1\nsrc/a.ts:1', ['src/b.ts:1', 'src/a.ts:1']],
+  ])('shows unified grep %s results Grok reports only as output bytes', async (outputMode, stdout, expected) => {
+    const tool = await restore(mode, unifiedGrepUpdates('grep', outputMode, { stdout: bytes(stdout), match_count: expected.length }));
+
+    const block = renderStoredToolCall(document.body.createDiv(), tool);
+    expand(block, /^Grep: export/);
+    expect(lines(block)).toEqual(expected);
+  });
+
+  it('shows a unified grep without matches as an empty result', async () => {
+    const tool = await restore(mode, unifiedGrepUpdates('grep', 'content', { stdout: [], match_count: 0 }));
+
+    expect(tool.result ?? '').toBe('');
+    const block = renderStoredToolCall(document.body.createDiv(), tool);
+    expand(block, /^Grep: export/);
+    expect(block.querySelector('.claudian-tool-empty')?.textContent).toBe(t('chat.tools.noResult'));
+  });
+
+  it('shows a tool search that found nothing without its raw record', async () => {
+    const tool = await restore(mode, editUpdates('search-tool', 'search_tool', { query: 'fetch' }, {
+      status: 'completed',
+      rawOutput: { type: 'SearchTool', result_count: 0, content: '{"mode":"search","pattern":"fetch","matches":[]}' },
+    }));
+
+    const block = renderStoredToolCall(document.body.createDiv(), tool);
+    expand(block, /^ToolSearch: fetch/);
+    expect(block.textContent).not.toContain('SearchTool');
+    expect(block.textContent).not.toContain('matches');
+  });
+
+  it('shows what a unified file delete reports', async () => {
+    const tool = { version: 1, name: 'Delete', kind: 'delete', namespace: 'grok_build', label: 'Delete', read_only: false };
+    const path = '/workspace/new.md';
+    const deleted = await restore(mode, [
+      { sessionUpdate: 'tool_call', toolCallId: 'delete', title: 'Delete', rawInput: { path }, _meta: { 'x.ai/tool': tool } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'delete', kind: 'delete', title: path, locations: [{ path }],
+        rawInput: { path }, _meta: { 'x.ai/tool': tool } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'delete', kind: 'delete', status: 'completed', title: path, locations: [{ path }],
+        rawInput: { path }, _meta: { 'x.ai/tool': tool },
+        rawOutput: { type: 'SearchReplace', EditsApplied: { old_string: '', new_string: '',
+          tool_output_for_prompt: `Successfully deleted file: ${path} (10 bytes)`, absolute_path: path, edits: { details: [] } } } },
+    ]);
+
+    expect(deleted).toMatchObject({ result: `Successfully deleted file: ${path} (10 bytes)`, status: 'completed' });
+    expect(getToolIcon(deleted.name)).toBe('trash-2');
   });
 
   it('shows directory listings carried only in the native output', async () => {
@@ -524,10 +610,12 @@ describe.each(['live', 'history'] as const)('%s Grok tool presentation', mode =>
     expect(within(block).getByRole('img', { name: 'image/png' }).getAttribute('src')).toBe(`data:image/png;base64,${data}`);
   });
 
-  it('shows image-only MCP results without the encoded payload', async () => {
+  it('shows image-only MCP results without stale progress or the encoded payload', async () => {
     const data = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==';
     const tool = await restore(mode, [
       { sessionUpdate: 'tool_call', toolCallId: 'image-only', title: 'use_tool', rawInput: { tool_name: 'probe__snapshot', tool_input: {} } },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'image-only', status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'Preparing screenshot...' } }] },
       { sessionUpdate: 'tool_call_update', toolCallId: 'image-only', status: 'completed', rawOutput: { type: 'MCP', tool_name: 'snapshot', server_name: 'probe',
         output: { OkayOutput: `data:image/png;base64,${data}` } } },
     ]);
@@ -536,7 +624,10 @@ describe.each(['live', 'history'] as const)('%s Grok tool presentation', mode =>
     expand(block, /^mcp__probe__snapshot/);
     expect(within(block).getByRole('img', { name: 'image/png' }).getAttribute('src')).toBe(`data:image/png;base64,${data}`);
     expect(block.textContent).not.toContain(data);
+    expect(block.textContent).not.toContain('Preparing screenshot...');
+    expect(block.textContent).not.toContain('Tool completed');
     expect(within(block).queryByText('No result')).toBeNull();
+    expect(await axe(block)).toHaveNoViolations();
   });
 
   it('keeps a backgrounded command completed when its task reports later output', async () => {
@@ -575,5 +666,17 @@ describe('live Grok event contracts', () => {
     ));
     expect(streamed.join('')).toBe('100%\nHTTP/2 200\n');
     expect(tool.result).toBe('100%\nHTTP/2 200');
+  });
+
+  it('streams the output Grok Build unified reports only in raw output while a command runs', async () => {
+    // Captured on 2.0.13: a running update carries no content, only `rawOutput`.
+    const call = 'call-088453c9-431d-4a07-a8bf-db83dcd680d6-0';
+    const tool = await restoreLive(subagentActivity.frames.flatMap(frame => (
+      (frame.params.update as { toolCallId?: string }).toolCallId === call ? [frame.params.update] : []
+    )) as NativeToolUpdates);
+
+    const streamed = liveEvents.flatMap(event => (event.type === 'tool_output' && event.toolCallId === call ? [event.content] : []));
+    expect(streamed.join('')).toBe('sub-tool-check\n');
+    expect(tool.result).toBe('sub-tool-check');
   });
 });

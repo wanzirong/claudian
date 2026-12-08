@@ -1,4 +1,5 @@
 import { getProviderConfig, setProviderConfig } from '../../core/providers/providerConfig';
+import { getRuntimeEnvironmentText } from '../../core/providers/providerEnvironment';
 import { hasStoredConfigNormalization } from '../../core/providers/settings/storedSettings';
 import type { ProviderModule } from '../../core/providers/types';
 import { claudeWorkspaceRegistration, getClaudeWorkspaceServices } from './app/ClaudeWorkspaceServices';
@@ -8,15 +9,17 @@ import { claudeSettingsReconciler } from './env/ClaudeSettingsReconciler';
 import { ClaudeExecutionBackend } from './execution/ClaudeExecutionBackend';
 import { ClaudeConversationHistoryService } from './history/ClaudeConversationHistoryService';
 import { ClaudeSubagentHistoryService } from './history/ClaudeSubagentHistoryService';
+import { resolveLegacyClaudeVisibleModelIds } from './legacyVisibleModels';
 import {
   getClaudeModelCatalog,
   getClaudeVisibleModelIds,
   hasClaudeModelIdentity,
   resolveClaudeVisibleModels,
 } from './modelOptions';
-import { projectClaudeModelSettings } from './modelPersistence';
+import { projectClaudeModelConfig } from './modelPersistence';
 import { ClaudeTaskResultInterpreter } from './runtime/ClaudeTaskResultInterpreter';
-import { getClaudeProviderSettings, updateClaudeProviderSettings } from './settings';
+import { resolveClaudeExecutionWorkingDirectory } from './runtime/probeClaudeRuntime';
+import { getClaudeModelSource, getClaudeProviderSettings, updateClaudeProviderSettings } from './settings';
 import { claudeSubagentAdapter } from './subagentAdapter';
 import { claudeChatUIConfig } from './ui/ClaudeChatUIConfig';
 
@@ -35,20 +38,26 @@ export const claudeProviderRegistration: ProviderModule = {
   chatUIConfig: claudeChatUIConfig,
   settingsReconciler: claudeSettingsReconciler,
   settingsStorage: {
-    projectPersistedConfig: projectClaudeModelSettings,
+    projectPersistedConfig: settings => projectClaudeModelConfig(getClaudeModelSource(settings)),
     needsReasoningMetadata(settings) {
-      const catalog = getClaudeModelCatalog(settings);
-      return resolveClaudeVisibleModels(settings, catalog).some(({ id, option }) => !option
+      const source = getClaudeModelSource(settings);
+      const catalog = getClaudeModelCatalog(source);
+      return resolveClaudeVisibleModels(source, catalog).some(({ id, option }) => !option
         || !hasClaudeModelIdentity(catalog, id)
         || (!option.supportedEffortLevels?.length && !option.reasoningMetadataResolved));
     },
-    hostScopedFields: ['cliPathsByHost'],
+    hostScopedFields: ['cliPathsByHost', 'installationMethodsByHost', 'wslDistroOverridesByHost'],
     normalizeStored(target, stored) {
       const storedConfig = getProviderConfig(stored, 'claude');
       const storedSettings = getClaudeProviderSettings(stored);
       updateClaudeProviderSettings(target, {
         ...storedSettings,
-        visibleModels: getClaudeVisibleModelIds(stored),
+        // An unset selection is persisted once from the legacy inputs that used to seed it.
+        visibleModels: getClaudeVisibleModelIds({ config: {
+          ...storedConfig,
+          visibleModels: storedSettings.visibleModels
+            ?? resolveLegacyClaudeVisibleModelIds(storedConfig, getRuntimeEnvironmentText(stored, 'claude')),
+        } }),
       });
       const targetConfig = getProviderConfig(target, 'claude');
       for (const key of RETIRED_CLAUDE_CONFIG_KEYS) delete targetConfig[key];
@@ -57,10 +66,11 @@ export const claudeProviderRegistration: ProviderModule = {
         || hasStoredConfigNormalization(storedConfig, targetConfig);
     },
   },
-  createExecutionBackend: plugin => new ClaudeExecutionBackend(plugin, {
+  resolveExecutionWorkingDirectory: (plugin, workingDirectory) => resolveClaudeExecutionWorkingDirectory(plugin.getRuntimeHost('claude'), workingDirectory),
+  createExecutionBackend: plugin => new ClaudeExecutionBackend(plugin.getRuntimeHost('claude'), {
     publishSessionCatalog: catalog => getClaudeWorkspaceServices()?.publishSessionCatalog(catalog),
   }),
-  createSubagentHistoryService: plugin => new ClaudeSubagentHistoryService(plugin),
+  createSubagentHistoryService: plugin => new ClaudeSubagentHistoryService(plugin.getRuntimeHost('claude')),
 
   historyService: new ClaudeConversationHistoryService(),
   taskResultInterpreter: new ClaudeTaskResultInterpreter(),

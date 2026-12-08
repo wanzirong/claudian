@@ -1,7 +1,8 @@
-import type { WorkspaceLeaf } from 'obsidian';
+import type { Scope, WorkspaceLeaf } from 'obsidian';
 
 import type { ProviderId } from '@/core/providers/types';
 import type { ChatMessage } from '@/core/types';
+import type { TranscriptScrollSnapshot } from '@/features/chat/rendering/TranscriptFollow';
 import type { ChatActivity } from '@/features/chat/state/types';
 
 /** Containers owned by the zen surface that receive a source's live nodes. */
@@ -18,6 +19,8 @@ export interface ZenModeSlots {
  */
 export interface ZenModeSource {
   readonly leaf: WorkspaceLeaf;
+  /** The view's key scope; zen focus inherits its hotkeys, such as Escape closing composer menus. */
+  readonly scope: Scope | null;
   /** The committed active runtime, or null while the view is not ready. */
   getZenPresentation(): ZenPresentationPort | null;
   /** The provider whose brand color the view currently shows. */
@@ -29,10 +32,7 @@ export interface ZenModeSource {
 }
 
 /** Reading intent captured before the transcript is relocated. */
-export interface ZenScrollSnapshot {
-  readonly top: number;
-  readonly follow: boolean;
-}
+export type ZenScrollSnapshot = TranscriptScrollSnapshot;
 
 /** Activity reads and tab-owned scroll behavior available to the zen presentation. */
 export interface ZenPresentationPort {

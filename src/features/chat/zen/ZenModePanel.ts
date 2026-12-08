@@ -8,7 +8,7 @@ import {
   scheduleAnimationFrame,
   type ScheduledAnimationFrame,
 } from '@/features/chat/utils/animationFrame';
-import { formatActivityPreview, type ZenActivityTone } from '@/features/chat/zen/activityPreview';
+import { formatActivityPreview } from '@/features/chat/zen/activityPreview';
 import type { ZenModeSlots, ZenPresentationPort } from '@/features/chat/zen/types';
 import { ZenComposerLayout } from '@/features/chat/zen/ZenComposerLayout';
 import { ZenPanelDock } from '@/features/chat/zen/ZenPanelDock';
@@ -26,6 +26,8 @@ export interface ZenModePanelOptions {
 const HOST_CLASS = 'claudian-zen-host';
 // Body-level surfaces that zen controls open; interacting with them is not leaving zen.
 const OWNED_OVERLAY_SELECTOR = '.menu, .modal-container, .suggestion-container';
+// Embedded documents consume their own pointer events and report entry through window blur.
+const EMBEDDED_FRAME_SELECTOR = 'iframe, webview';
 
 let panelSequence = 0;
 
@@ -54,7 +56,6 @@ export class ZenModePanel {
   #pendingFrame: ScheduledAnimationFrame | null = null;
   #historyExpanded: boolean;
   #hasHistory = false;
-  #lastTone: ZenActivityTone | null = null;
   readonly #composerLayout: ZenComposerLayout;
   readonly #dock: ZenPanelDock;
   #destroyed = false;
@@ -122,6 +123,7 @@ export class ZenModePanel {
     });
 
     hostEl.ownerDocument.addEventListener('pointerdown', this.#handleOutsidePointerDown, true);
+    hostEl.ownerDocument.defaultView?.addEventListener('blur', this.#handleWindowBlur);
 
     this.slots = { historyEl: this.#historyEl, composerEl, sideChatChipEl };
     this.#composerLayout = new ZenComposerLayout(composerEl);
@@ -179,6 +181,7 @@ export class ZenModePanel {
     this.#composerLayout.destroy();
     this.#dock.destroy();
     this.hostEl.ownerDocument.removeEventListener('pointerdown', this.#handleOutsidePointerDown, true);
+    this.hostEl.ownerDocument.defaultView?.removeEventListener('blur', this.#handleWindowBlur);
     this.#rootEl.remove();
     this.hostEl.removeClass(HOST_CLASS);
   }
@@ -202,6 +205,11 @@ export class ZenModePanel {
   readonly #handleOutsidePointerDown = (event: PointerEvent): void => {
     const target = event.target as Node | null;
     if (target) this.#collapseOnLeave(target);
+  };
+
+  readonly #handleWindowBlur = (): void => {
+    const active = this.hostEl.ownerDocument.activeElement;
+    if (active?.matches(EMBEDDED_FRAME_SELECTOR)) this.#collapseOnLeave(active);
   };
 
   /** Collapses visible history when interaction moves outside zen and the overlays its controls open. */
@@ -240,14 +248,8 @@ export class ZenModePanel {
       if (hasHistory && this.#historyExpanded) runtime.restoreScroll();
     }
 
-    if (preview.tone !== this.#lastTone) {
-      if (preview.tone === 'action-required' || preview.tone === 'error') {
-        this.#statusEl.setText(preview.text);
-      } else if (this.#lastTone === 'action-required' || this.#lastTone === 'error') {
-        this.#statusEl.setText('');
-      }
-      this.#lastTone = preview.tone;
-    }
+    const status = preview.tone === 'action-required' || preview.tone === 'error' ? preview.text : '';
+    if (this.#statusEl.textContent !== status) this.#statusEl.setText(status);
   }
 
   #renderPreviewIcon(toolName: string | null): void {

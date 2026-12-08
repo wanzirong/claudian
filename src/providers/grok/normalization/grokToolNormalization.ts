@@ -1,4 +1,7 @@
+import { SESSION_TOOL_MCP_SERVER_NAME } from '@/core/session-tools/sessionToolMCP';
 import { diffFromStructuredPatch } from '@/core/tools/toolDiff';
+import { isSessionTool, type SessionToolName } from '@/core/tools/toolNames';
+import { type ACPToolRawNameProvenance, ACPToolStreamAdapter } from '@/providers/acp/ACPToolStreamAdapter';
 import { stringifyUnknown } from '@/utils/stringify';
 
 import { extractResolvedAnswersFromResultText } from '../../../core/tools/toolInput';
@@ -7,6 +10,7 @@ import {
   TOOL_ASK_USER_QUESTION,
   TOOL_BASH,
   TOOL_BASH_OUTPUT,
+  TOOL_DELETE,
   TOOL_EDIT,
   TOOL_EDIT_IMAGE,
   TOOL_ENTER_PLAN_MODE,
@@ -34,16 +38,18 @@ import type {
   WebSearchResultItem,
 } from '../../../core/types';
 import type { StructuredPatchHunk } from '../../../core/types/diff';
-import type { ACPToolRawNameProvenance } from '../../acp/ACPToolStreamAdapter';
 import { GROK_SUBAGENT_LIFECYCLE_TOOL_NAMES } from './grokLifecycleToolNames';
 
 const GROK_TOOL_NAME_MAP: Readonly<Record<string, string>> = {
   apply_patch: TOOL_APPLY_PATCH,
   ask_user_question: TOOL_ASK_USER_QUESTION,
+  delete: TOOL_DELETE,
   edit_notebook: TOOL_NOTEBOOK_EDIT,
   enter_plan_mode: TOOL_ENTER_PLAN_MODE,
   exit_plan_mode: TOOL_EXIT_PLAN_MODE,
   get_terminal_command_output: TOOL_BASH_OUTPUT,
+  // Grok Build unified's directory listing ("List Files"), with `list_dir`'s input and output.
+  glob: TOOL_LS,
   grep: TOOL_GREP,
   hashline_edit: TOOL_EDIT,
   hashline_grep: TOOL_GREP,
@@ -88,6 +94,8 @@ export interface GrokRawToolNameResolution {
 }
 
 export function normalizeGrokToolName(rawName: string, rawInput?: unknown, rawOutput?: unknown): string {
+  const sessionTool = resolveSessionToolName(rawName, rawInput, rawOutput);
+  if (sessionTool) return sessionTool;
   const normalized = rawName.trim();
   const lookup = normalized.toLowerCase();
   // Background shells share the task-output tool with subagents; only proven shell results leave the lifecycle.
@@ -101,22 +109,41 @@ export function normalizeGrokToolName(rawName: string, rawInput?: unknown, rawOu
   if (lookup === 'use_tool' && isRecord(rawInput) && typeof rawInput.tool_name === 'string' && rawInput.tool_name.trim()) {
     return `mcp__${rawInput.tool_name.trim()}`;
   }
-  return GROK_TOOL_NAME_MAP[lookup] ?? (normalized || 'tool');
+  // Own entries only: prototype keys (e.g. constructor) stay unknown names.
+  return Object.hasOwn(GROK_TOOL_NAME_MAP, lookup) ? GROK_TOOL_NAME_MAP[lookup] : (normalized || 'tool');
+}
+
+function resolveSessionToolName(rawName: string, rawInput?: unknown, rawOutput?: unknown): SessionToolName | undefined {
+  const key = isRecord(rawInput) && typeof rawInput.tool_name === 'string' ? rawInput.tool_name.trim() : rawName.trim();
+  const prefix = `${SESSION_TOOL_MCP_SERVER_NAME}__`;
+  const name = key.startsWith(prefix) ? key.slice(prefix.length) : undefined;
+  if (name && isSessionTool(name)) return name;
+  if (isRecord(rawOutput) && rawOutput.type === 'MCP'
+    && rawOutput.server_name === SESSION_TOOL_MCP_SERVER_NAME
+    && typeof rawOutput.tool_name === 'string' && isSessionTool(rawOutput.tool_name)) {
+    return rawOutput.tool_name;
+  }
+  return undefined;
 }
 
 export function resolveGrokRawToolName(
   currentRawName: GrokRawToolNameResolution | undefined,
-  update: { kind?: string | null; title?: string | null },
+  update: { _meta?: unknown; kind?: string | null; title?: string | null },
 ): GrokRawToolNameResolution {
   const title = update.title?.trim();
   const normalizedTitle = title?.toLowerCase();
   if (currentRawName?.provenance === 'title') {
     return currentRawName;
   }
+  // Grok Build unified names its own tools in their metadata; a call a load replays has a label as its title.
+  const nativeName = readGrokBuildToolName(update._meta);
+  if (nativeName) {
+    return { provenance: 'title', rawName: nativeName };
+  }
   if (
     normalizedTitle
     && (
-      normalizedTitle in GROK_TOOL_NAME_MAP
+      Object.hasOwn(GROK_TOOL_NAME_MAP, normalizedTitle)
       || GROK_SUBAGENT_LIFECYCLE_TOOL_NAMES.has(normalizedTitle)
     )
   ) {
@@ -133,6 +160,12 @@ export function resolveGrokRawToolName(
     return { provenance: 'kind', rawName: kind };
   }
   return { provenance: 'fallback', rawName: 'tool' };
+}
+
+function readGrokBuildToolName(meta: unknown): string | undefined {
+  const tool = isRecord(meta) ? meta['x.ai/tool'] : undefined;
+  if (!isRecord(tool) || tool.namespace !== 'grok_build' || typeof tool.name !== 'string') return undefined;
+  return tool.name.trim().toLowerCase() || undefined;
 }
 
 export function normalizeGrokToolCall(value: {
@@ -221,8 +254,9 @@ export function normalizeGrokToolUpdate<T extends GrokToolUpdateFields>(update: 
     case 'Bash':
       return normalizeTerminalUpdate(update, output);
     case 'GrepSearch': {
-      const matches = formatGrepMatches(output.file_matches);
-      return matches ? withText(update, matches) : update;
+      // Grok Build unified fills `file_matches` only in content mode; other modes report ripgrep's own lines.
+      const matches = formatGrepMatches(output.file_matches) ?? readByteText(output.stdout)?.replace(/\n$/, '');
+      return matches !== undefined ? withText(update, matches) : update;
     }
     case 'ListDir':
       return isRecord(output.Content) && typeof output.Content.content === 'string'
@@ -256,7 +290,18 @@ export function normalizeGrokToolUpdate<T extends GrokToolUpdateFields>(update: 
         : update;
     case 'SearchTool': {
       const tools = typeof output.content === 'string' ? formatToolCatalog(output.content) : null;
-      return tools ? withText(update, tools) : update;
+      if (tools) return withText(update, tools);
+      // A search that found nothing reports its query back, which is no result.
+      return output.result_count === 0 ? withText(update, '') : update;
+    }
+    case 'SearchReplace': {
+      // An edit shows its diff; a delete reports only what Grok tells the model.
+      const edits = isRecord(output.EditsApplied) ? output.EditsApplied : null;
+      return !Array.isArray(update.content) || update.content.length === 0
+        ? typeof edits?.tool_output_for_prompt === 'string'
+          ? withText(update, edits.tool_output_for_prompt)
+          : withFallbackText(update, output)
+        : update;
     }
     case 'Workflow':
       return typeof output.message === 'string' && !hasTextContent(update)
@@ -275,7 +320,9 @@ function normalizeTerminalUpdate<T extends GrokToolUpdateFields>(
   const presented = mapContentText(update, text => collapseCarriageReturns(stripAnsi(text)));
   // Progress output rewrites the current line, so only completed lines are stable enough to stream.
   if (update.status !== 'completed') {
-    const streamed = readContentText(presented);
+    // Grok Build unified may report a running command's output only in `rawOutput`.
+    const streamed = readContentText(presented)
+      ?? (typeof output.output_for_prompt === 'string' ? collapseCarriageReturns(stripAnsi(output.output_for_prompt)) : undefined);
     return streamed === undefined || update.status === 'failed'
       ? presented
       : withText(presented, streamed.slice(0, streamed.lastIndexOf('\n') + 1));
@@ -464,6 +511,12 @@ function formatGrepMatches(value: unknown): string | null {
   return lines.length > 0 ? lines.join('\n') : null;
 }
 
+/** UTF-8 text Grok sends as an array of bytes; undefined for anything else. */
+function readByteText(value: unknown): string | undefined {
+  if (!Array.isArray(value) || !value.every(byte => Number.isInteger(byte) && byte >= 0 && byte <= 255)) return undefined;
+  return new TextDecoder().decode(new Uint8Array(value as number[]));
+}
+
 function stripAnsi(text: string): string {
   // eslint-disable-next-line no-control-regex -- ANSI escape sequences begin with the ESC control character.
   return text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '');
@@ -525,6 +578,58 @@ function buildCitationResults(value: unknown): WebSearchResultItem[] | undefined
   return urls.length > 0 ? urls.map(url => ({ title: url, url })) : undefined;
 }
 
+/**
+ * Native structured answers (`picked` labels plus the `typed` "Other" text). The message reports a
+ * typed answer only as "Other" with trailing notes, so it is the fallback for results without them.
+ */
+function readStructuredQuestionAnswers(value: unknown): AskUserAnswers | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const answers: AskUserAnswers = {};
+  for (const entry of value) {
+    if (!isRecord(entry) || typeof entry.question !== 'string' || !Array.isArray(entry.picked)) continue;
+    const values = [
+      ...entry.picked.filter((label): label is string => typeof label === 'string' && label !== ''),
+      ...(typeof entry.typed === 'string' && entry.typed ? [entry.typed] : []),
+    ];
+    if (values.length === 0) continue;
+    Object.defineProperty(answers, entry.question, {
+      value: entry.multiSelect === true ? values : values.join(', '),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return Object.keys(answers).length > 0 ? answers : undefined;
+}
+
+const ANSWER_MESSAGE_PREFIX = 'User has answered your questions: ';
+const ANSWER_MESSAGE_SUFFIX = '. You can now continue with the user\'s answers in mind.';
+const ANSWER_NOTES_MARKER = ' user notes: ';
+const ENTRY_SEPARATOR = ', ';
+
+/**
+ * Grok's accepted-answer message: `"<question>"="<labels>"` entries joined by `, `, each optionally
+ * followed by ` selected preview:\n<preview>` and ` user notes: <typed text>`. A typed-only answer
+ * reads `"Other"` with the typed text in its notes. Unquoted notes are delimited by the next entry.
+ */
+function parseGrokAnswerMessage(message: string): AskUserAnswers | undefined {
+  if (!message.startsWith(ANSWER_MESSAGE_PREFIX)) return undefined;
+  const body = message.slice(ANSWER_MESSAGE_PREFIX.length, message.endsWith(ANSWER_MESSAGE_SUFFIX) ? -ANSWER_MESSAGE_SUFFIX.length : undefined);
+  const entries = [...body.matchAll(/"([^"]+)"="([^"]*)"/g)];
+  const answers: AskUserAnswers = {};
+  entries.forEach((entry, index) => {
+    const next = entries[index + 1];
+    // Entries are joined by the separator, so an entry's trailing text ends just before it.
+    const trailing = body.slice(entry.index + entry[0].length, next ? next.index - ENTRY_SEPARATOR.length : undefined);
+    const notesAt = trailing.indexOf(ANSWER_NOTES_MARKER);
+    const notes = notesAt < 0 ? '' : trailing.slice(notesAt + ANSWER_NOTES_MARKER.length).trim();
+    const labels = entry[2];
+    const value = !notes ? labels : labels === 'Other' ? notes : `${labels}, ${notes}`;
+    Object.defineProperty(answers, entry[1], { value, enumerable: true, writable: true, configurable: true });
+  });
+  return entries.length > 0 ? answers : undefined;
+}
+
 function normalizeGrokQuestionAnswers(
   rawName: string,
   input: Record<string, unknown>,
@@ -538,6 +643,8 @@ function normalizeGrokQuestionAnswers(
     : isRecord(rawOutput.userAnswered)
       ? rawOutput.userAnswered
       : null;
+  const structured = readStructuredQuestionAnswers(userAnswered?.answers);
+  if (structured) return structured;
   const message = userAnswered && typeof userAnswered.message === 'string'
     ? userAnswered.message.trim()
     : '';
@@ -546,7 +653,7 @@ function normalizeGrokQuestionAnswers(
   const questions = Array.isArray(input.questions)
     ? input.questions.filter(isRecord)
     : [];
-  const parsed = extractResolvedAnswersFromResultText(message);
+  const parsed = parseGrokAnswerMessage(message) ?? extractResolvedAnswersFromResultText(message);
   if (parsed && questions.length !== 1) return parsed;
   if (questions.length !== 1) {
     return undefined;
@@ -556,12 +663,17 @@ function normalizeGrokQuestionAnswers(
   const questionText = typeof question.question === 'string' ? question.question : '';
   if (!questionText) return undefined;
   const questionId = typeof question.id === 'string' ? question.id : '';
-  if (parsed && (parsed[questionText] !== undefined || (questionId && parsed[questionId] !== undefined))) {
+  if (parsed && (Object.hasOwn(parsed, questionText) || (questionId && Object.hasOwn(parsed, questionId)))) {
     return parsed;
   }
   const answers: AskUserAnswers = { [questionText]: message };
   if (questionId) {
-    answers[questionId] = message;
+    Object.defineProperty(answers, questionId, {
+      value: message,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return answers;
 }
@@ -571,6 +683,10 @@ export function normalizeGrokToolInput(rawName: string, value: unknown, rawOutpu
     ? value
     : value === undefined ? {} : { value };
 
+  if (resolveSessionToolName(rawName, value, rawOutput) && isRecord(input.tool_input)) {
+    return input.tool_input;
+  }
+
   switch (rawName.trim().toLowerCase()) {
     case 'get_command_or_subagent_output': {
       const shells = readShellTaskResults(rawOutput);
@@ -579,6 +695,7 @@ export function normalizeGrokToolInput(rawName: string, value: unknown, rawOutpu
     case 'hashline_read':
     case 'read_file':
       return addInputAlias(input, 'file_path', ['target_file', 'path']);
+    case 'glob':
     case 'list_dir':
       return addInputAlias(input, 'path', ['target_directory']);
     case 'skill':
@@ -638,4 +755,25 @@ function formatToolOutput(value: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Grok's tool normalization, for one stream of tool calls. */
+export function createGrokToolStreamAdapter(): ACPToolStreamAdapter {
+  return new ACPToolStreamAdapter({
+    normalizeToolInput(rawName, input, rawOutput) {
+      return normalizeGrokToolInput(rawName ?? 'tool', input, rawOutput);
+    },
+    normalizeToolName(rawName, rawInput, rawOutput) {
+      return normalizeGrokToolName(rawName ?? 'tool', rawInput, rawOutput);
+    },
+    normalizeToolResultDetails(rawName, input, rawOutput) {
+      return normalizeGrokToolResultDetails(rawName ?? 'tool', input, rawOutput);
+    },
+    buildToolProviderPayload(rawName, rawInput, rawOutput) {
+      return buildGrokToolProviderPayload({ rawInput, rawName: rawName ?? 'tool', rawOutput });
+    },
+    resolveRawToolName(currentRawName, update) {
+      return resolveGrokRawToolName(currentRawName, update);
+    },
+  });
 }

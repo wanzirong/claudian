@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   ProviderBackgroundEventScope,
+  ProviderBackgroundTask,
   ProviderExecutionBackend,
   ProviderExecutionEvent,
   ProviderExecutionRequest,
@@ -11,6 +12,7 @@ import type {
   ProviderSessionEvent,
   ProviderSessionSnapshot,
   ProviderSessionStatus,
+  SteerableExecutionSession,
 } from '@/core/execution';
 
 type WithoutScope<T> = T extends unknown ? Omit<T, 'scope'> : never;
@@ -22,6 +24,13 @@ export class FakeSideSession implements ProviderExecutionSession {
   readonly requests: ProviderExecutionRequest[] = [];
   disposeCalls = 0;
   cancelCalls = 0;
+  /** A native task that outlives its turn (Claude background shell), which the provider keeps the process for. */
+  liveNativeTask = false;
+  /** The live background tasks the session reports; announce changes with `background_tasks_changed`. */
+  backgroundTasks: ProviderBackgroundTask[] = [];
+  /** Stop requests in order; each settles through `stopResults` when one is queued. */
+  readonly stoppedTasks: string[] = [];
+  readonly stopResults: Array<Promise<void>> = [];
   private active: FakeRun | null = null;
   private lastBackgroundScope?: ProviderBackgroundEventScope;
   private latestRun: FakeRun | null = null;
@@ -33,7 +42,19 @@ export class FakeSideSession implements ProviderExecutionSession {
   private sessionSequence = 0;
   private readonly backgrounds = new Map<string, number>();
 
-  constructor(readonly config: ProviderSessionConfig) {}
+  constructor(
+    readonly config: ProviderSessionConfig,
+    private readonly onExecute: (request: ProviderExecutionRequest) => void = () => undefined,
+  ) {}
+
+  blocksIdleRelease(): boolean { return this.liveNativeTask; }
+
+  getBackgroundTasks(): readonly ProviderBackgroundTask[] { return this.backgroundTasks; }
+
+  stopBackgroundTask(taskId: string): Promise<void> {
+    this.stoppedTasks.push(taskId);
+    return this.stopResults.shift() ?? Promise.resolve();
+  }
 
   execute(request: ProviderExecutionRequest): ProviderExecutionRun {
     if (this.active) throw new Error('A side execution is already active');
@@ -43,6 +64,7 @@ export class FakeSideSession implements ProviderExecutionSession {
     this.active = run;
     this.latestRun = run;
     run.emit({ accepted: true, type: 'turn_started' });
+    this.onExecute(request);
     return run;
   }
 
@@ -142,12 +164,53 @@ export class FakeSideSession implements ProviderExecutionSession {
   }
 }
 
+/** A session whose provider accepts every steer; side sessions are not steerable unless a test opts in. */
+export class SteerableFakeSideSession extends FakeSideSession implements SteerableExecutionSession {
+  readonly steerRequests: ProviderExecutionRequest[] = [];
+  private readonly steerListeners = new Set<(request: ProviderExecutionRequest) => void>();
+
+  async steer(request: ProviderExecutionRequest): Promise<boolean> {
+    this.steerRequests.push(request);
+    for (const listener of [...this.steerListeners]) listener(request);
+    return true;
+  }
+
+  /** Arm before submitting to observe the next steer. */
+  nextSteer(): Promise<ProviderExecutionRequest> {
+    return new Promise(resolve => {
+      const listener = (request: ProviderExecutionRequest): void => {
+        this.steerListeners.delete(listener);
+        resolve(request);
+      };
+      this.steerListeners.add(listener);
+    });
+  }
+}
+
 export class FakeSideBackend implements ProviderExecutionBackend {
   readonly providerId = 'claude' as const;
   readonly sessions: FakeSideSession[] = [];
+  private readonly requestListeners = new Set<(request: ProviderExecutionRequest) => void>();
+
+  constructor(private readonly options: { steerable?: boolean } = {}) {}
+
+  /** Arm before submitting so tests observe provider handoff without polling the DOM. */
+  nextRequest(matches: (request: ProviderExecutionRequest) => boolean): Promise<ProviderExecutionRequest> {
+    return new Promise(resolve => {
+      const listener = (request: ProviderExecutionRequest): void => {
+        if (!matches(request)) return;
+        this.requestListeners.delete(listener);
+        resolve(request);
+      };
+      this.requestListeners.add(listener);
+    });
+  }
 
   createSession(config: ProviderSessionConfig): ProviderExecutionSession {
-    const session = new FakeSideSession(config);
+    const onExecute = (request: ProviderExecutionRequest): void => {
+      for (const listener of [...this.requestListeners]) listener(request);
+    };
+    const session = this.options.steerable ? new SteerableFakeSideSession(config, onExecute) : new FakeSideSession(config, onExecute);
     this.sessions.push(session);
     return session;
   }
@@ -155,6 +218,12 @@ export class FakeSideBackend implements ProviderExecutionBackend {
   get latest(): FakeSideSession {
     const session = this.sessions.at(-1);
     if (!session) throw new Error('No side session was created');
+    return session;
+  }
+
+  get latestSteerable(): SteerableFakeSideSession {
+    const session = this.latest;
+    if (!(session instanceof SteerableFakeSideSession)) throw new Error('The latest session is not steerable');
     return session;
   }
 }

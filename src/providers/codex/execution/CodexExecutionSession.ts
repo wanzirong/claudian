@@ -2,6 +2,9 @@ import { randomUUID } from 'crypto';
 
 import { parseCompactCommand } from '@/core/commands/compactCommand';
 import {
+  type ChatRewindMode,
+  type ChatRewindResult,
+  type ProviderBackgroundTask,
   type ProviderExecutionErrorCategory,
   type ProviderExecutionRequest,
   type ProviderExecutionRun,
@@ -12,14 +15,16 @@ import {
   type ProviderSessionSnapshot,
   type ProviderSessionStatus,
   RequestedRunChannel,
+  type RewindableExecutionSession,
   SessionSnapshotState,
   type SteerableExecutionSession,
 } from '@/core/execution';
-import type { SystemPromptSettings } from '@/core/prompt/mainAgent';
 import { ProviderModelUnavailableError } from '@/core/providers/models/ProviderModelUnavailableError';
-import type { ProviderHost } from '@/core/providers/ProviderHost';
+import type { ProviderRuntimeHost } from '@/core/providers/ProviderRuntimeHost';
 import type { StreamChunk } from '@/core/types';
 import { createTurnStats, isTokenCount } from '@/core/types';
+import { t } from '@/i18n/i18n';
+import { resolveCodexReasoningSummary } from '@/providers/codex/config';
 import {
   deriveCodexSessionsRootFromSessionPath,
   findCodexSessionFileAsync,
@@ -28,6 +33,7 @@ import type { CodexAppServerRuntime } from '@/providers/codex/runtime/CodexAppSe
 import type {
   ConfigReadParams,
   ConfigReadResult,
+  GuardianReviewCompleted,
   ItemCompletedNotification,
   ServerRequestResolvedNotification,
   ThreadCompactStartResult,
@@ -40,16 +46,16 @@ import type {
 import { assertCodexModelAvailable } from '@/providers/codex/runtime/CodexModelAvailability';
 import { CodexNotificationRouter } from '@/providers/codex/runtime/CodexNotificationRouter';
 import { CodexRPCResponseError } from '@/providers/codex/runtime/CodexRPCTransport';
+import { describeAutoReview, describeReviewAction, isReportedReview, reviewActionSummary } from '@/providers/codex/runtime/notifications/codexAutoReview';
 import {
-  getCodexProviderSettings,
-  getEffectiveCodexReasoningSummary,
-} from '@/providers/codex/settings';
-import type {
-  CodexPendingForkTarget,
-  CodexProviderState,
+  clearCodexResumeState,
+  type CodexPendingForkTarget,
+  type CodexProviderState,
+  getCodexState,
 } from '@/providers/codex/types';
 
 import type { CodexActiveRun } from './CodexActiveRun';
+import { CodexBackgroundTasks } from './CodexBackgroundTasks';
 import { CodexCompletionRecovery } from './CodexCompletionRecovery';
 import { adaptCodexStreamChunk } from './CodexExecutionEventNormalizer';
 import { CodexExecutionServerRequestRouter } from './CodexExecutionServerRequestRouter';
@@ -68,8 +74,8 @@ import {
   resolveCodexTurnSandboxPolicy,
   resolveCodexTurnSettings,
 } from './codexTurnConfig';
+import { submitCodexReviewOverride } from './submitCodexReviewOverride';
 
-const CODEX_SUPPORTS_EXACT_BUILT_IN_TOOL_ALLOW_LIST = false;
 const CODEX_CONSUMED_FORK_STATE_KEYS = [
   'forkSource',
   'forkSourceSessionFilePath',
@@ -83,7 +89,7 @@ const JSON_RPC_PRE_HANDOFF_REJECTION_CODES = new Set([
 ]);
 
 export class CodexExecutionSession
-  implements ProviderExecutionSession, SteerableExecutionSession {
+  implements ProviderExecutionSession, SteerableExecutionSession, RewindableExecutionSession {
   readonly providerId = 'codex' as const;
   readonly sessionInstanceId = randomUUID();
 
@@ -96,6 +102,7 @@ export class CodexExecutionSession
   private readonly threads: CodexThreadBinder;
   private readonly completionRecovery: CodexCompletionRecovery;
   private readonly turn: CodexTurnBinding;
+  private recentDenials: GuardianReviewCompleted[] = [];
 
   private activeRun: CodexActiveRun | null = null;
   private disposePromise: Promise<void> | null = null;
@@ -115,16 +122,41 @@ export class CodexExecutionSession
     () => this.connection.targetWorkingDirectory(),
   );
 
+  private readonly backgroundTasks = new CodexBackgroundTasks({
+    transport: () => this.connection.transport,
+    threads: () => this.connection.scope?.ownedThreads ?? [],
+    describeAgent: threadId => this.subagents.describe(threadId),
+    interruptThread: async (threadId) => {
+      const scope = this.connection.scope;
+      if (!scope) throw new Error('Codex is not running.');
+      await scope.interruptChild(threadId);
+    },
+    changed: () => { this.state.emit({ type: 'background_tasks_changed' }); },
+  });
+
   hasBackgroundWork(): boolean { return this.connection.hasBackgroundWork; }
+
+  /** Releasing would unsubscribe the thread, and Codex then unloads it and kills its terminals. */
+  blocksIdleRelease(): boolean { return this.backgroundTasks.hasLiveTerminal; }
+
+  getBackgroundTasks(): readonly ProviderBackgroundTask[] { return this.backgroundTasks.tasks; }
+
+  stopBackgroundTask(taskId: string): Promise<void> { return this.backgroundTasks.stop(taskId); }
 
   private threadId: string | null;
   private sessionFilePath: string | null;
   private sessionFileLookupThreadId: string | null = null;
   private workspaceDependencyToolVersion: number | null;
+  private sessionToolVersion: number | null;
   private nativeConversationContextEstablished: boolean;
+  /**
+   * A thread this session started whose first turn Codex has not accepted yet. Codex writes no
+   * rollout before that, so the thread stays out of the published binding until then.
+   */
+  private unacceptedThreadId: string | null = null;
 
   constructor(
-    private readonly plugin: ProviderHost,
+    private readonly host: ProviderRuntimeHost,
     private readonly config: ProviderSessionConfig,
     private readonly runtime: CodexAppServerRuntime,
   ) {
@@ -133,32 +165,43 @@ export class CodexExecutionSession
       providerId: this.providerId,
       sessionInstanceId: this.sessionInstanceId,
       providerState: config.resumeSeed?.providerState,
-      readProviderSessionId: () => this.threadId,
+      readProviderSessionId: () => this.#publishedThreadId(),
       projectProviderState: state => this.#projectProviderState(state),
     });
     this.connection = new CodexSessionConnection({
-      vaultWorkingDirectory: config.vaultWorkingDirectory,
+      workingDirectory: config.workingDirectory,
       observer: {
         notification: (method, params) => this.handleNotification(method, params),
+        nativeActivity: (method, params) => this.backgroundTasks.observe(method, params),
+        rootTurnStarted: threadId => this.#acceptStartedThread(threadId),
         serverRequest: (id, method, params) => this.serverRequestRouter.handleServerRequest(id, method, params),
         stop: () => this.dispose(),
-        workChanged: () => this.#releaseRetiredConnection(),
+        workChanged: () => {
+          this.backgroundTasks.schedule();
+          this.#releaseRetiredConnection();
+        },
       },
       onExit: () => this.#handleConnectionExit(),
       onRetired: () => this.#releaseRetiredConnection(),
       onRelease: () => {
+        this.serverRequestRouter.abortAll('session-disposed');
         this.subagents.clear();
+        this.backgroundTasks.reset();
+        this.recentDenials = [];
         this.threads.unload();
         this.serverRequestRouter.setDynamicToolRegistry(null);
       },
-    });
+    }, config.sessionTools);
     this.threads = new CodexThreadBinder(
       {
         threadResumed: thread => this.subagents.seed(thread),
         threadStarted: (active, identity) => {
           this.workspaceDependencyToolVersion = identity.workspaceDependencyToolVersion;
+          this.sessionToolVersion = identity.sessionToolVersion;
           this.threadId = identity.threadId;
+          this.unacceptedThreadId = identity.threadId;
           this.sessionFilePath = identity.sessionFilePath;
+          this.#retainUnboundTranscript();
           this.#publishNativeOwnershipSnapshot(active);
         },
         forkTargetAdopted: (active, target) => this.#adoptPendingForkTarget(active, target),
@@ -166,7 +209,8 @@ export class CodexExecutionSession
           for (const key of CODEX_CONSUMED_FORK_STATE_KEYS) {
             this.state.deleteProviderStateValue(key);
           }
-          this.state.setStatus('idle');
+          // Publishes the new provider state mid-run; the run keeps executing.
+          this.state.bumpRevision();
           this.#emitSnapshot(active);
         },
       },
@@ -188,16 +232,27 @@ export class CodexExecutionSession
       ?? null;
     this.workspaceDependencyToolVersion =
       codexState.workspaceDependencyToolVersion ?? null;
+    this.sessionToolVersion = codexState.sessionToolVersion ?? null;
     this.serverRequestRouter = new CodexExecutionServerRequestRouter(
       this.sessionInstanceId,
       config.interactionPort,
       (threadId, turnId) => this.turn.observe(threadId, turnId),
+      () => {
+        const active = this.activeRun;
+        if (!active?.nativeThreadId || !active.nativeTurnId || active.run.isTerminal) return null;
+        return {
+          localTurnId: active.run.turnId,
+          nativeThreadId: active.nativeThreadId,
+          nativeTurnId: active.nativeTurnId,
+          cancellation: active.cancellation,
+          toolPolicy: active.toolPolicy,
+        };
+      },
+      () => this.connection.supportsReviewGrants,
     );
     this.completionRecovery = new CodexCompletionRecovery({
-      lifecycleGeneration: () => this.lifecycleGeneration,
-      activeRun: () => this.activeRun,
       transport: () => this.connection.transport,
-      replayNotification: (method, params) => this.handleNotification(method, params),
+      replayNotification: (method, params) => this.connection.scope?.notification(method, params),
       fail: (active, message) => this.#finishError(active, 'provider', message, true),
     });
     this.turn = new CodexTurnBinding(
@@ -205,9 +260,38 @@ export class CodexExecutionSession
         activeRun: () => this.activeRun,
         markNativeContextEstablished: active => this.#markNativeConversationContextEstablished(active),
       },
-      this.serverRequestRouter,
       this.completionRecovery,
     );
+  }
+
+  async previewRewind(_userId: string, _assistantId: string | undefined, mode: ChatRewindMode = 'conversation') {
+    if (mode !== 'conversation') return { canRewind: false, error: t('chat.rewind.conversationOnly') };
+    if (!this.threadId || this.threads.pendingFork || !this.#resolveNativePersistence() || this.unacceptedThreadId) {
+      return { canRewind: false, error: t('chat.rewind.targetMissing') };
+    }
+    if (this.disposed || this.activeRun || this.connection.hasBackgroundWork || this.blocksIdleRelease()) {
+      return { canRewind: false, error: t('chat.rewind.busy') };
+    }
+    return { canRewind: true };
+  }
+
+  async rewind(userId: string, assistantId: string | undefined, mode: ChatRewindMode = 'conversation'): Promise<ChatRewindResult> {
+    const preview = await this.previewRewind(userId, assistantId, mode);
+    if (!preview.canRewind || !this.threadId) return preview;
+    const threadId = this.threadId;
+    const generation = this.lifecycleGeneration;
+    await this.#ensureConnection(generation, new AbortController().signal);
+    const isCurrent = () => this.#isLifecycleCurrent(generation) && this.threadId === threadId
+      && !this.activeRun && !this.connection.scope?.hasWork && !this.blocksIdleRelease();
+    if (!isCurrent()) return { canRewind: false, error: t('chat.rewind.busy') };
+    const result = await this.threads.rewindTurn(threadId, userId, isCurrent);
+    if (!result) return { canRewind: false, error: t('chat.rewind.targetMissing') };
+    this.sessionFilePath = result.path;
+    this.nativeConversationContextEstablished = !result.emptied;
+    this.recentDenials = [];
+    this.subagents.clear();
+    this.state.bumpRevision();
+    return { canRewind: true, sessionStrategy: 'preserve-provider-session' };
   }
 
   execute(request: ProviderExecutionRequest): ProviderExecutionRun {
@@ -227,6 +311,7 @@ export class CodexExecutionSession
         },
       }),
       cancellation: new AbortController(),
+      toolPolicy: request.toolPolicy,
       nativeThreadId: null,
       nativeTurnId: null,
       nativeStartSubmitted: false,
@@ -263,7 +348,7 @@ export class CodexExecutionSession
   }
 
   async steer(request: ProviderExecutionRequest): Promise<boolean> {
-    try { assertCodexModelAvailable(this.plugin.settings, request.configuration.model); }
+    try { assertCodexModelAvailable(this.host, request.configuration.model); }
     catch (error) { if (error instanceof ProviderModelUnavailableError) return false; throw error; }
     const active = this.activeRun;
     const scope = this.connection.scope;
@@ -342,8 +427,8 @@ export class CodexExecutionSession
   ): Promise<void> {
     const generation = this.lifecycleGeneration;
     try {
-      assertCodexModelAvailable(this.plugin.settings, request.configuration.model);
-      let settings = resolveCodexTurnSettings(this.plugin.settings);
+      assertCodexModelAvailable(this.host, request.configuration.model);
+      let settings = resolveCodexTurnSettings(this.host);
       let model = resolveCodexTurnModel(request, settings);
       if (!model) {
         this.#finishError(
@@ -355,19 +440,6 @@ export class CodexExecutionSession
         return;
       }
       let effort = resolveCodexTurnReasoningEffort(request, settings, model);
-
-      if (
-        request.toolPolicy.kind === 'allow-list'
-        && !CODEX_SUPPORTS_EXACT_BUILT_IN_TOOL_ALLOW_LIST
-      ) {
-        this.#finishError(
-          active,
-          'configuration',
-          'Codex app-server does not support exact allow-list enforcement for provider built-in tools.',
-          false,
-        );
-        return;
-      }
 
       const compact = parseCompactCommand(request.input.filter(block => block.type === 'text').map(block => block.text).join('\n\n'));
       if (
@@ -387,21 +459,20 @@ export class CodexExecutionSession
       await this.#ensureConnection(generation, active.cancellation.signal);
       if (!this.#isRunCurrent(active, generation)) return;
       // Connection acquisition can wait out a settings transition.
-      settings = resolveCodexTurnSettings(this.plugin.settings);
+      settings = resolveCodexTurnSettings(this.host);
       model = resolveCodexTurnModel(request, settings)!;
       effort = resolveCodexTurnReasoningEffort(request, settings, model);
 
       const policy = resolveCodexTurnPolicy(request, settings);
       const serviceTier = resolveCodexServiceTier(request, model, settings);
       const replayConversationHistory = !this.nativeConversationContextEstablished;
-      this.turn.setToolPolicy(request.toolPolicy);
       const thread = await this.threads.ensureThread(
         active,
         {
           model,
           policy,
           serviceTier,
-          baseInstructions: resolveCodexBaseInstructions(request, this.#getSystemPromptSettings()),
+          baseInstructions: resolveCodexBaseInstructions(request),
           persistExtendedHistory: this.#resolveNativePersistence(),
           toolPolicy: request.toolPolicy,
         },
@@ -438,9 +509,13 @@ export class CodexExecutionSession
       this.turn.begin(new CodexNotificationRouter(
         chunk => this.handleStreamChunk(active, chunk),
         this.connection.targetWorkingDirectory(),
+        false,
+        (phase, event) => {
+          if (phase === 'completed' && isReportedReview(event)) active.run.emit({ type: 'notice', message: this.#reviewMessage(event) });
+        },
       ));
 
-      assertCodexModelAvailable(this.plugin.settings, request.configuration.model);
+      assertCodexModelAvailable(this.host, request.configuration.model);
       if (compact && !compact.instructions) {
         if (!await this.#allowRequestedTurn(active, generation)) return;
         active.nativeStartSubmitted = true;
@@ -462,7 +537,6 @@ export class CodexExecutionSession
 
       const turnInput = buildCodexTurnPrompt(
         request,
-        hostPath => this.#mapRequiredHostPath(hostPath),
         thread.forkCheckpoint,
         replayConversationHistory,
       );
@@ -499,8 +573,8 @@ export class CodexExecutionSession
         model,
         serviceTier,
         effort,
-        summary: getEffectiveCodexReasoningSummary(settings, model),
-        personality: getCodexProviderSettings(settings).responseStyle,
+        summary: resolveCodexReasoningSummary(settings.codex, model),
+        personality: settings.codex.responseStyle,
         ...(sandboxPolicy ? { sandboxPolicy } : {}),
         collaborationMode,
       }, this.inputBundles.handOff(bundle));
@@ -508,6 +582,7 @@ export class CodexExecutionSession
         this.threads.confirmSandboxOverride(sandboxRevision, policy.sandbox);
       }
       this.#markNativeConversationContextEstablished(active);
+      // A deferred cancellation still releases this native turn when it settles.
       if (active.run.isCancellationRequested) {
         active.nativeTurnId = result.turn.id;
       }
@@ -519,6 +594,45 @@ export class CodexExecutionSession
       }
       this.#handleExecutionFailure(active, error);
     }
+  }
+
+  get #canApproveReview(): boolean {
+    return this.config.supportsReviewDenialPicker === true && this.connection.supportsReviewGrants
+      && (!this.activeRun || this.activeRun.toolPolicy.kind === 'provider-default');
+  }
+
+  #reviewMessage(event: GuardianReviewCompleted): string {
+    const denied = this.#canApproveReview && event.review.status === 'denied';
+    if (denied) this.#rememberDenial(event);
+    return describeAutoReview(event, denied);
+  }
+
+  #rememberDenial(event: GuardianReviewCompleted): void {
+    const others = this.recentDenials.filter(entry => entry.threadId !== event.threadId || entry.reviewId !== event.reviewId);
+    this.recentDenials = [event, ...others].slice(0, 10);
+  }
+
+  getReviewDenials() {
+    if (!this.#canApproveReview) return [];
+    return this.recentDenials.filter(event => event.threadId === this.threadId).map(event => ({
+      value: event.reviewId, label: describeReviewAction(event.action), description: event.review.rationale ?? undefined,
+      action: reviewActionSummary(event.action),
+      approve: async (): Promise<boolean> => {
+        const transport = this.connection.transport;
+        if (!transport || !this.#canApproveReview || event.threadId !== this.threadId || !this.recentDenials.includes(event)) return false;
+        this.recentDenials = this.recentDenials.filter(entry => entry !== event);
+        try {
+          const idleRollout = !this.activeRun && this.connection.persistsIdleReviewGrants ? this.sessionFilePath : null;
+          await submitCodexReviewOverride(transport, event, idleRollout);
+        } catch (error) {
+          // A missing acknowledgement can follow a successful native write.
+          if (!(error instanceof CodexRPCResponseError)) throw new Error(t('chat.approval.review.retryUnconfirmed'), { cause: error });
+          if (transport === this.connection.transport && event.threadId === this.threadId) this.#rememberDenial(event);
+          throw error;
+        }
+        return true;
+      },
+    }));
   }
 
   async #ensureConnection(generation: number, signal: AbortSignal): Promise<void> {
@@ -557,7 +671,8 @@ export class CodexExecutionSession
     if (method === 'item/completed') {
       const notification = params as ItemCompletedNotification;
       if (notification.item.type === 'subAgentActivity') {
-        this.subagents.activity(notification.item, notification.turnId);
+        if (notification.threadId === this.threadId) this.subagents.activity(notification.item, notification.turnId);
+        else this.subagents.childActivity(notification.threadId, notification.item, notification.turnId);
       }
     }
     if (this.disposed) return;
@@ -575,6 +690,8 @@ export class CodexExecutionSession
       }
       return;
     }
+    // Guardian warnings carry a thread but no turn, including on child threads.
+    if (method === 'guardianWarning' && (params as { threadId: string }).threadId !== this.threadId) return;
     if (method === 'serverRequest/resolved') {
       const resolved = params as ServerRequestResolvedNotification;
       this.serverRequestRouter.resolveNativeRequest(
@@ -602,9 +719,24 @@ export class CodexExecutionSession
   #markNativeConversationContextEstablished(
     active: CodexActiveRun,
   ): void {
-    if (this.nativeConversationContextEstablished) return;
+    const acceptedStartedThread = this.unacceptedThreadId !== null;
+    this.unacceptedThreadId = null;
+    if (this.nativeConversationContextEstablished && !acceptedStartedThread) return;
     this.nativeConversationContextEstablished = true;
     this.#publishNativeOwnershipSnapshot(active);
+  }
+
+  /** A started turn proves Codex wrote the thread's rollout, even when its run already ended. */
+  #acceptStartedThread(threadId: string): void {
+    if (threadId !== this.unacceptedThreadId) return;
+    this.unacceptedThreadId = null;
+    this.nativeConversationContextEstablished = true;
+    this.state.bumpRevision();
+    this.#publishSnapshot();
+  }
+
+  #publishedThreadId(): string | null {
+    return this.threadId === this.unacceptedThreadId ? null : this.threadId;
   }
 
   private handleStreamChunk(active: CodexActiveRun, chunk: StreamChunk): void {
@@ -617,7 +749,6 @@ export class CodexExecutionSession
           : 'provider',
         chunk.content,
         chunk.code === 'provider_session_missing',
-        chunk.providerSessionId,
       );
       return;
     }
@@ -650,8 +781,10 @@ export class CodexExecutionSession
     target: CodexPendingForkTarget,
   ): void {
     this.threadId = target.threadId;
+    this.unacceptedThreadId = null;
     this.sessionFilePath = target.sessionFilePath ?? null;
-    this.state.setStatus('idle');
+    // Publishes the adopted target mid-run; the run keeps executing.
+    this.state.bumpRevision();
     this.#emitSnapshot(active);
   }
 
@@ -698,6 +831,7 @@ export class CodexExecutionSession
 
   #finishCancelled(active: CodexActiveRun): void {
     if (this.activeRun !== active || active.run.isTerminal) return;
+    // A deferred cancellation may settle after the process exited; its invalidation stands.
     this.#finishRunState(active);
     active.run.finish({
       type: 'cancelled',
@@ -711,7 +845,6 @@ export class CodexExecutionSession
     category: ProviderExecutionErrorCategory,
     message: string,
     recoverable: boolean,
-    missingProviderSessionId?: string,
   ): void {
     if (this.activeRun !== active || active.run.isTerminal) return;
     const invalidationReason: ProviderSessionInvalidation['reason'] | null =
@@ -733,17 +866,20 @@ export class CodexExecutionSession
       category,
       message,
       recoverable,
-      ...(missingProviderSessionId ? { missingProviderSessionId } : {}),
     });
     this.#releaseRun(active);
   }
 
   #finishRunState(active: CodexActiveRun): void {
-    this.state.setStatus('idle');
+    this.state.settleActivity(false);
     this.#emitSnapshot(active);
   }
 
   #releaseRun(active: CodexActiveRun): void {
+    if (active.nativeThreadId && active.nativeTurnId) {
+      this.connection.scope?.releaseTurn(active.nativeThreadId, active.nativeTurnId);
+    }
+    active.cancellation.abort();
     this.completionRecovery.cancel();
     this.turn.release();
     this.serverRequestRouter.abortAll(
@@ -770,7 +906,6 @@ export class CodexExecutionSession
         'provider-session-missing',
         message,
         true,
-        this.threadId ?? undefined,
       );
       return;
     }
@@ -833,15 +968,11 @@ export class CodexExecutionSession
   }
 
   #publishNativeOwnershipSnapshot(active: CodexActiveRun): void {
-    const status = this.state.status;
     const isCurrentExecution = (
       this.activeRun === active
       && !active.run.isTerminal
       && !active.run.isCancellationRequested
-      && !this.disposed
-      && status !== 'invalidated'
-      && status !== 'disposed'
-      && status !== 'cancelling'
+      && this.state.status !== 'invalidated'
     );
     if (isCurrentExecution) {
       this.state.setStatus('executing');
@@ -855,10 +986,34 @@ export class CodexExecutionSession
     }
   }
 
+  /**
+   * A fresh thread replaces the stored transcript locator. One left without a thread binding
+   * (e.g. by an older missing-thread reset) still holds the earlier turns, so keep it as history.
+   */
+  #retainUnboundTranscript(): void {
+    const stored = getCodexState(this.state.providerState);
+    if (!stored.sessionFilePath || stored.threadId || stored.forkSource) return;
+    const draft = { sessionId: null, providerState: { ...this.state.providerState } };
+    if (!clearCodexResumeState(draft)) return;
+    this.state.setProviderStateValue('previousSegments', draft.providerState.previousSegments);
+    // Recorded deletes override projection, so drop only stale values the new thread does not replace.
+    const replaced = {
+      sessionFilePath: this.sessionFilePath,
+      sessionToolVersion: this.sessionToolVersion,
+      workspaceDependencyToolVersion: this.workspaceDependencyToolVersion,
+    };
+    for (const [key, value] of Object.entries(replaced)) {
+      if (value === null && this.state.hasProviderStateValue(key)) this.state.deleteProviderStateValue(key);
+    }
+  }
+
   /** Overlays the session's native identity onto the stored resume state. */
   #projectProviderState(state: Record<string, unknown>): Record<string, unknown> {
     const pendingForkTarget = this.threads.pendingForkTarget;
     const transcriptRootPath = this.#resolveTranscriptRootHost();
+    if (this.threadId !== null && this.#publishedThreadId() === null) {
+      return { ...state, ...(transcriptRootPath ? { transcriptRootPath } : {}) };
+    }
     return {
       ...state,
       ...(this.threadId
@@ -878,22 +1033,14 @@ export class CodexExecutionSession
               this.workspaceDependencyToolVersion,
           }
         : {}),
+      ...(this.sessionToolVersion !== null ? { sessionToolVersion: this.sessionToolVersion } : {}),
       ...(pendingForkTarget
         ? { pendingForkTarget: { ...pendingForkTarget } }
         : {}),
     } satisfies CodexProviderState & Record<string, unknown>;
   }
 
-  #getSystemPromptSettings(): SystemPromptSettings {
-    return {
-      mediaFolder: this.plugin.settings.mediaFolder,
-      customPrompt: this.plugin.settings.systemPrompt,
-      vaultPath: this.config.vaultWorkingDirectory,
-      userName: this.plugin.settings.userName,
-    };
-  }
-
-  #resolveNativePersistence(): boolean | undefined {
+  #resolveNativePersistence(): boolean {
     if (this.config.nativePersistence === 'enabled') return true;
     if (this.config.nativePersistence === 'disabled-if-supported') return false;
     return this.config.lifecycle === 'persistent';
@@ -989,6 +1136,8 @@ function isMissingThreadError(message: string): boolean {
       normalized.includes('not found')
       || normalized.includes('does not exist')
       || normalized.includes('missing')
+      // `thread/resume` of a thread absent from the current CODEX_HOME.
+      || normalized.includes('no rollout found')
     )
   );
 }

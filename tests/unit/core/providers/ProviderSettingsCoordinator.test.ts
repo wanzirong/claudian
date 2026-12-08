@@ -7,8 +7,7 @@ import { getProviderSettingsSnapshotWithModel } from '@/core/providers/conversat
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderSettingsCoordinator } from '@/core/providers/ProviderSettingsCoordinator';
 import type { ProviderSettingsReconciler } from '@/core/providers/types';
-import type { Conversation } from '@/core/types';
-import { DEFAULT_CLAUDE_PROVIDER_SETTINGS } from '@/providers/claude/settings';
+import { DEFAULT_CLAUDE_PROVIDER_SETTINGS } from '@/providers/claude/config';
 
 describe('ProviderSettingsCoordinator', () => {
   it('commits only the target provider preferences without changing its selected model', () => {
@@ -96,9 +95,15 @@ describe('ProviderSettingsCoordinator', () => {
 
     it.each([
       {
-        caseName: 'legacy Fast with no catalog default',
-        storedServiceTier: 'fast',
+        caseName: 'an advertised Fast tier with no catalog default',
+        storedServiceTier: 'priority',
         defaultServiceTier: null,
+        expectedServiceTier: 'priority',
+      },
+      {
+        caseName: 'an unsupported tier falling back to a Fast catalog default',
+        storedServiceTier: 'unsupported',
+        defaultServiceTier: 'priority',
         expectedServiceTier: 'priority',
       },
       {
@@ -107,13 +112,21 @@ describe('ProviderSettingsCoordinator', () => {
         defaultServiceTier: 'priority',
         expectedServiceTier: 'default',
       },
+      {
+        caseName: 'an advertised tier beyond Fast',
+        storedServiceTier: 'ultrafast',
+        defaultServiceTier: null,
+        extraServiceTiers: [{ id: 'ultrafast', name: 'Ultrafast', description: 'Lowest latency' }],
+        expectedServiceTier: 'ultrafast',
+      },
     ])('canonicalizes $caseName for a model snapshot', ({
       storedServiceTier,
       defaultServiceTier,
+      extraServiceTiers = [],
       expectedServiceTier,
     }) => {
       const discoveredModels = TEST_CODEX_CATALOG.map(model => model.model === TEST_CODEX_MODEL
-        ? { ...model, defaultServiceTier }
+        ? { ...model, defaultServiceTier, serviceTiers: [...model.serviceTiers, ...extraServiceTiers] }
         : model);
       const settings: Record<string, unknown> = {
         settingsProvider: 'codex',
@@ -209,6 +222,27 @@ describe('ProviderSettingsCoordinator', () => {
       expect(settings.effortLevel).toBe('unsupported');
       expect(settings.serviceTier).toBe('priority');
     });
+
+    it('projects default service tier for providers without a service-tier policy', () => {
+      const settings: Record<string, unknown> = {
+        settingsProvider: 'claude',
+        model: 'claude-code/claude-sonnet-4-5',
+        effortLevel: 'high',
+        serviceTier: 'priority',
+        savedProviderServiceTier: { claude: 'priority' },
+        providerConfigs: {
+          claude: claudeCatalogFixture(['claude-sonnet-4-5'], ['low', 'high']),
+        },
+      };
+
+      const snapshot = getProviderSettingsSnapshotWithModel(
+        settings,
+        'claude',
+        'claude-code/claude-sonnet-4-5',
+      );
+
+      expect(snapshot.serviceTier).toBe('default');
+    });
   });
 
   describe('normalizeProviderSelection', () => {
@@ -238,6 +272,34 @@ describe('ProviderSettingsCoordinator', () => {
 
       expect(changed).toBe(true);
       expect(settings.settingsProvider).toBe('claude');
+    });
+
+    it('does not save the previous provider\'s permission mode as the new provider\'s choice', () => {
+      const settings: Record<string, unknown> = {
+        settingsProvider: 'codex',
+        permissionMode: 'yolo',
+        savedProviderPermissionMode: { claude: 'manual', codex: 'yolo' },
+        providerConfigs: { codex: { enabled: false } },
+      };
+
+      ProviderSettingsCoordinator.normalizeProviderSelection(settings);
+      ProviderSettingsCoordinator.persistProjectedProviderState(settings);
+
+      expect(settings.permissionMode).toBe('manual');
+      expect(settings.savedProviderPermissionMode).toEqual({ claude: 'manual', codex: 'yolo' });
+    });
+
+    it('fails a malformed saved permission mode closed when switching to that provider', () => {
+      const settings: Record<string, unknown> = {
+        settingsProvider: 'codex',
+        permissionMode: 'yolo',
+        savedProviderPermissionMode: { claude: false, codex: 'yolo' },
+        providerConfigs: { codex: { enabled: false } },
+      };
+
+      ProviderSettingsCoordinator.normalizeProviderSelection(settings);
+
+      expect(settings.permissionMode).toBe('manual');
     });
 
     it('returns false when already normalized (no-op)', () => {
@@ -321,6 +383,7 @@ describe('ProviderSettingsCoordinator', () => {
         model: 'sonnet',
         effortLevel: 'high',
         serviceTier: 'default',
+        permissionMode: 'yolo',
         titleGenerationModel: 'sonnet',
         savedProviderModel: { codex: TEST_CODEX_MODEL },
         savedProviderEffort: { codex: 'medium' },
@@ -344,97 +407,50 @@ describe('ProviderSettingsCoordinator', () => {
       expect(ProviderRegistry.isEnabled('claude', settings)).toBe(false);
       expect(settings.settingsProvider).toBe('codex');
       expect(settings.model).toBe(`openai-codex/${TEST_CODEX_MODEL}`);
+      // Claude's YOLO stays Claude's; Codex never chose a mode, so it starts at its default.
+      expect(settings.permissionMode).toBe('auto-review');
+      expect(settings.savedProviderPermissionMode).toEqual({ claude: 'yolo' });
       expect(settings.titleGenerationModel).toBe('sonnet');
     });
   });
 
   describe('reconcileProviders', () => {
-    it('filters conversations per provider', () => {
-      const reconcileSpy = jest.spyOn(
-        ProviderRegistry.getSettingsReconciler('claude'),
-        'reconcileModelWithEnvironment',
-      );
-
-      const claudeConv = { providerId: 'claude', messages: [] } as unknown as Conversation;
-      const otherConv = { providerId: 'codex', messages: [] } as unknown as Conversation;
-      const settings: Record<string, unknown> = { model: 'haiku' };
-
-      ProviderSettingsCoordinator.reconcileProviders(
-        settings, [claudeConv, otherConv], ProviderRegistry.getRegisteredProviderIds(),
-      );
-
-      // Claude reconciler should only receive claude conversations
-      expect(reconcileSpy).toHaveBeenCalledWith(
-        settings,
-        [claudeConv],
-      );
-
-      reconcileSpy.mockRestore();
-    });
-
-    it('defaults existing providers to invalidation and separates reload-policy providers', () => {
-      const defaultReconciler: ProviderSettingsReconciler = {
-        invalidateConversationSessions: jest.fn(conversations => conversations),
-        reconcileModelWithEnvironment: jest.fn((_settings, conversations) => ({
-          changed: true,
-          invalidatedConversations: conversations,
-        })),
-        normalizeModelVariantSettings: jest.fn(() => false),
+    it('reports exactly the providers whose runtime inputs changed', () => {
+      const changedReconciler: ProviderSettingsReconciler = {
+        reconcileModelWithEnvironment: vi.fn(() => ({ changed: true })),
+        normalizeModelVariantSettings: vi.fn(() => false),
       };
-      const reloadReconciler: ProviderSettingsReconciler = {
-        environmentSessionPolicy: 'reload',
-        invalidateConversationSessions: jest.fn(conversations => conversations),
-        reconcileModelWithEnvironment: jest.fn(() => ({
-          changed: true,
-          invalidatedConversations: [],
-        })),
-        normalizeModelVariantSettings: jest.fn(() => false),
+      const unchangedReconciler: ProviderSettingsReconciler = {
+        reconcileModelWithEnvironment: vi.fn(() => ({ changed: false })),
+        normalizeModelVariantSettings: vi.fn(() => false),
       };
       const originalGetSettingsReconciler = ProviderRegistry.getSettingsReconciler.bind(
         ProviderRegistry,
       );
       const originalGetChatUIConfig = ProviderRegistry.getModelPolicy.bind(ProviderRegistry);
-      const reconcilerSpy = jest.spyOn(ProviderRegistry, 'getSettingsReconciler')
+      const reconcilerSpy = vi.spyOn(ProviderRegistry, 'getSettingsReconciler')
         .mockImplementation((providerId) => {
-          if (providerId === 'fake-invalidate') return defaultReconciler;
-          if (providerId === 'fake-reload') return reloadReconciler;
+          if (providerId === 'fake-changed') return changedReconciler;
+          if (providerId === 'fake-unchanged') return unchangedReconciler;
           return originalGetSettingsReconciler(providerId);
         });
-      const settingsProviderSpy = jest.spyOn(ProviderRegistry, 'resolveSettingsProviderId')
-        .mockReturnValue('fake-invalidate');
-      const uiConfigSpy = jest.spyOn(ProviderRegistry, 'getModelPolicy')
+      const settingsProviderSpy = vi.spyOn(ProviderRegistry, 'resolveSettingsProviderId')
+        .mockReturnValue('fake-changed');
+      const uiConfigSpy = vi.spyOn(ProviderRegistry, 'getModelPolicy')
         .mockImplementation((providerId) => (
-          providerId === 'fake-invalidate' || providerId === 'fake-reload'
+          providerId === 'fake-changed' || providerId === 'fake-unchanged'
             ? originalGetChatUIConfig('claude')
             : originalGetChatUIConfig(providerId)
         ));
-      const invalidatedConversation = {
-        id: 'invalidate-conversation',
-        providerId: 'fake-invalidate',
-        messages: [],
-      } as unknown as Conversation;
-      const preservedConversation = {
-        id: 'reload-conversation',
-        providerId: 'fake-reload',
-        messages: [],
-      } as unknown as Conversation;
-
       const result = ProviderSettingsCoordinator.reconcileProviders(
         { model: 'haiku' },
-        [invalidatedConversation, preservedConversation],
-        ['fake-invalidate', 'fake-reload'],
+        ['fake-unchanged', 'fake-changed'],
       );
       reconcilerSpy.mockRestore();
       settingsProviderSpy.mockRestore();
       uiConfigSpy.mockRestore();
 
-      expect(defaultReconciler.environmentSessionPolicy).toBeUndefined();
-      expect(result.environmentChangedProviderIds).toEqual([
-        'fake-invalidate',
-        'fake-reload',
-      ]);
-      expect(result.sessionInvalidationProviderIds).toEqual(['fake-invalidate']);
-      expect(result.invalidatedConversations).toEqual([invalidatedConversation]);
+      expect(result).toEqual({ changed: true, environmentChangedProviderIds: ['fake-changed'], deferredProviderIds: [] });
     });
   });
 
@@ -449,7 +465,7 @@ describe('ProviderSettingsCoordinator', () => {
         savedProviderModel: { codex: 'gpt-5.4' },
       };
 
-      expect(ProviderSettingsCoordinator.normalizeAllModelVariants(settings)).toBe(true);
+      expect(ProviderSettingsCoordinator.normalizeAllModelVariants(settings)).toBe(false);
       expect(settings.model).toBe('gpt-5.4');
       expect(settings.savedProviderModel).toEqual({ codex: 'gpt-5.4' });
     });
@@ -592,7 +608,7 @@ describe('ProviderSettingsCoordinator', () => {
         },
       };
 
-      ProviderSettingsCoordinator.reconcileProviders(settings, [], ['claude']);
+      ProviderSettingsCoordinator.reconcileProviders(settings, ['claude']);
 
       expect(settings.savedProviderModel).toMatchObject({
         claude: 'claude-code/fable-v1',
@@ -616,7 +632,7 @@ describe('ProviderSettingsCoordinator', () => {
         },
       };
 
-      ProviderSettingsCoordinator.reconcileProviders(settings, [], ['claude']);
+      ProviderSettingsCoordinator.reconcileProviders(settings, ['claude']);
 
       expect(settings.titleGenerationModel).toBe('claude-code/fable-old');
 
@@ -625,7 +641,7 @@ describe('ProviderSettingsCoordinator', () => {
         'ANTHROPIC_DEFAULT_FABLE_MODEL=fable-new',
       ].join('\n');
 
-      ProviderSettingsCoordinator.reconcileProviders(settings, [], ['claude']);
+      ProviderSettingsCoordinator.reconcileProviders(settings, ['claude']);
 
       expect(settings.titleGenerationModel).toBe('claude-code/fable-old');
     });
@@ -644,6 +660,14 @@ describe('ProviderSettingsCoordinator', () => {
       expect(ProviderSettingsCoordinator.getProviderSettingsSnapshot(settings, 'grok').permissionMode)
         .toBe('auto');
       expect(settings.permissionMode).toBe(permissionMode);
+    });
+
+    it('preserves the saved Antigravity Auto permission mode', () => {
+      const snapshot = ProviderSettingsCoordinator.getProviderSettingsSnapshot({
+        settingsProvider: 'claude', permissionMode: 'normal',
+        savedProviderPermissionMode: { antigravity: 'auto' },
+      }, 'antigravity');
+      expect(snapshot.permissionMode).toBe('auto');
     });
 
     it.each(['normal', 'acceptEdits', 'yolo'])('preserves the saved Grok permission %s', permissionMode => {
@@ -711,23 +735,41 @@ describe('ProviderSettingsCoordinator', () => {
       expect(snapshot.permissionMode).toBe(mode);
     });
 
-    it.each([
-      [undefined, 'acceptEdits'],
-      ['default', 'manual'],
-      ['acceptEdits', 'acceptEdits'],
-      ['auto', 'auto'],
-      [['auto'], 'manual'],
-    ])('migrates a legacy Claude Safe selection with safe mode %p to %s', (safeMode, expected) => {
-      const providerConfigs = safeMode ? { claude: { safeMode } } : {};
+    it.each([undefined, { safeMode: 'acceptEdits' }])('fails the retired Claude Safe selection closed with config %o', (claudeConfig) => {
       for (const saved of [{ claude: 'normal' }, {}]) {
         const snapshot = ProviderSettingsCoordinator.getProviderSettingsSnapshot({
           settingsProvider: 'claude',
           permissionMode: 'normal',
           savedProviderPermissionMode: saved,
-          providerConfigs,
+          providerConfigs: claudeConfig ? { claude: claudeConfig } : {},
         }, 'claude');
-        expect(snapshot.permissionMode).toBe(expected);
+        expect(snapshot.permissionMode).toBe('manual');
       }
+    });
+
+    it.each([false, null, {}, 1])('fails a malformed saved Claude permission mode %o closed instead of reusing YOLO', (saved) => {
+      const settings: Record<string, unknown> = {
+        settingsProvider: 'claude',
+        permissionMode: 'yolo',
+        savedProviderPermissionMode: { claude: saved },
+      };
+
+      expect(ProviderSettingsCoordinator.getProviderSettingsSnapshot(settings, 'claude').permissionMode).toBe('manual');
+      ProviderSettingsCoordinator.projectActiveProviderState(settings);
+      expect(settings.permissionMode).toBe('manual');
+    });
+
+    it('keeps a malformed saved permission mode failing closed after another provider persists', () => {
+      const settings: Record<string, unknown> = {
+        settingsProvider: 'codex',
+        permissionMode: 'normal',
+        savedProviderPermissionMode: { claude: false },
+        providerConfigs: { codex: { enabled: true } },
+      };
+
+      ProviderSettingsCoordinator.persistProjectedProviderState(settings, 'codex');
+
+      expect(ProviderSettingsCoordinator.getProviderSettingsSnapshot(settings, 'claude').permissionMode).toBe('manual');
     });
 
     it('projects saved model and effort for the settings provider', () => {
@@ -978,19 +1020,13 @@ describe('ProviderSettingsCoordinator', () => {
 
   describe('provider-scoped reconciliation', () => {
     it('updates the inactive provider snapshot without clobbering the active projection', () => {
-      const codexConv = {
-        providerId: 'codex',
-        sessionId: 'thread-1',
-        messages: [],
-      } as unknown as Conversation;
-
       const settings: Record<string, unknown> = {
         settingsProvider: 'claude',
         providerConfigs: {
           codex: {
             enabled: true,
             discoveredModels: TEST_CODEX_CATALOG,
-            environmentVariables: `OPENAI_MODEL=${TEST_CODEX_MODEL}`,
+            environmentVariables: `OPENAI_MODEL=${TEST_CODEX_MODEL}\nOPENAI_BASE_URL=https://codex.example.test`,
           },
         },
         model: 'haiku',
@@ -1002,12 +1038,11 @@ describe('ProviderSettingsCoordinator', () => {
       };
 
       const result = ProviderSettingsCoordinator.reconcileProviders(
-        settings, [codexConv], ProviderRegistry.getRegisteredProviderIds(),
+        settings, ProviderRegistry.getRegisteredProviderIds(),
       );
 
       expect(result.changed).toBe(true);
-      expect(codexConv.sessionId).toBeNull();
-      expect(codexConv.providerState).toBeUndefined();
+      expect(result.environmentChangedProviderIds).toContain('codex');
       expect(settings.model).toBe('haiku');
       expect(settings.savedProviderModel).toEqual({
         claude: 'haiku',

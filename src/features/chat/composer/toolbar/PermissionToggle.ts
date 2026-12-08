@@ -1,8 +1,9 @@
 import { setIcon } from 'obsidian';
 
 import type { ProviderPermissionModeOption } from '@/core/providers/types';
-import { runToolbarAction, ToolbarMenu, type ToolbarMenuGroup } from '@/features/chat/composer/toolbar/ToolbarMenu';
 import type { ToolbarCallbacks } from '@/features/chat/composer/toolbar/types';
+import { t } from '@/i18n/i18n';
+import { runToolbarAction, ToolbarMenu, type ToolbarMenuGroup } from '@/shared/toolbar/ToolbarMenu';
 
 /** Choice among the provider's permission modes. */
 export class PermissionToggle {
@@ -16,7 +17,7 @@ export class PermissionToggle {
     this.callbacks = callbacks;
     this.menu = new ToolbarMenu(parentEl, {
       anchorCls: 'claudian-permission-toggle',
-      menuLabel: 'Permission mode',
+      menuLabel: t('chat.permissionMode.label'),
       closeOnSelect: true,
       group: menuGroup,
       onOpen: () => this.updateDisplay(),
@@ -37,23 +38,23 @@ export class PermissionToggle {
 
   updateDisplay() {
     const options = this.#getOptions();
-    if (!this.visible || options.length === 0) {
+    const mode = this.callbacks.getSettings().permissionMode;
+    // Settings arrive resolved against the provider's policy; never show a mode that would not run.
+    const current = options.find(option => option.value === mode);
+    if (!this.visible || !current) {
       this.menu.close(false);
       this.menu.anchorEl.addClass('claudian-hidden');
       return;
     }
 
     this.menu.anchorEl.removeClass('claudian-hidden');
-    const mode = this.callbacks.getSettings().permissionMode;
-    // The projection normalizes the stored mode; the first option only covers a transient mismatch.
-    const current = options.find(option => option.value === mode) ?? options[0];
     const bypasses = current.bypassesApprovals === true;
     this.labelEl.setText(current.label);
     this.iconEl.empty();
     this.iconEl.toggleClass('claudian-hidden', !bypasses);
     if (bypasses) setIcon(this.iconEl, 'shield-alert');
     this.menu.buttonEl.toggleClass('claudian-toolbar-chip--alert', bypasses);
-    this.menu.buttonEl.setAttribute('aria-label', `Permission mode: ${current.label}`);
+    this.menu.buttonEl.setAttribute('aria-label', t('chat.permissionMode.current', { mode: current.label }));
 
     this.menu.menuEl.empty();
     for (const choice of options) {
@@ -68,7 +69,7 @@ export class PermissionToggle {
           runToolbarAction(async () => {
             await this.callbacks.onPermissionModeChange(choice.value);
             this.updateDisplay();
-          }, 'Failed to change permission mode');
+          }, t('chat.permissionMode.changeFailed'));
         },
       });
     }

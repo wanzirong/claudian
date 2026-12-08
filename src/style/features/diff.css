@@ -28,7 +28,7 @@
 /* Two-part header: name (fixed) + summary (flexible) */
 .claudian-write-edit-name {
   font-family: var(--font-monospace);
-  font-size: 13px;
+  font-size: calc(13 * var(--claudian-font-px));
   font-weight: 400;
   color: var(--text-normal);
   white-space: nowrap;
@@ -37,7 +37,7 @@
 
 .claudian-write-edit-summary {
   font-family: var(--font-monospace);
-  font-size: 13px;
+  font-size: calc(13 * var(--claudian-font-px));
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -48,7 +48,7 @@
 
 .claudian-write-edit-stats {
   font-family: var(--font-monospace);
-  font-size: 11px;
+  font-size: calc(11 * var(--claudian-font-px));
   flex-shrink: 0;
 }
 
@@ -92,7 +92,7 @@
 .claudian-write-edit-diff {
   flex: 1;
   font-family: var(--font-monospace);
-  font-size: 12px;
+  font-size: calc(12 * var(--claudian-font-px));
   line-height: 1.5;
   max-height: 300px;
   overflow: auto;
@@ -102,7 +102,7 @@
 .claudian-write-edit-error,
 .claudian-write-edit-done-text {
   font-family: var(--font-monospace);
-  font-size: 12px;
+  font-size: calc(12 * var(--claudian-font-px));
   color: var(--text-muted);
 }
 
@@ -140,7 +140,7 @@
 }
 
 .claudian-diff-delete {
-  background: rgb(255 80 80 / 25%);
+  background: rgb(255 80 80 / 18%);
   color: var(--text-normal);
 }
 
@@ -148,13 +148,23 @@
   color: var(--color-red);
 }
 
+.claudian-diff-inline-delete {
+  background: rgb(255 80 80 / 38%);
+  border-radius: 2px;
+}
+
 .claudian-diff-insert {
-  background: rgb(80 200 80 / 25%);
+  background: rgb(80 200 80 / 18%);
   color: var(--text-normal);
 }
 
 .claudian-diff-insert .claudian-diff-prefix {
   color: var(--color-green);
+}
+
+.claudian-diff-inline-insert {
+  background: rgb(80 200 80 / 38%);
+  border-radius: 2px;
 }
 
 /* Hunk separator */
@@ -166,7 +176,40 @@
   border-top: 1px dashed var(--background-modifier-border);
   border-bottom: 1px dashed var(--background-modifier-border);
   margin: 8px 0;
-  font-size: 11px;
+  font-size: calc(11 * var(--claudian-font-px));
+}
+
+.claudian-diff-more {
+  display: flex;
+  justify-content: center;
+  margin: 8px 0;
+}
+
+.claudian-diff-more > button.claudian-diff-more-btn,
+.claudian-diff-more > button.claudian-diff-more-btn:hover,
+.claudian-diff-more > button.claudian-diff-more-btn:focus-visible,
+.claudian-diff-more > button.claudian-diff-more-btn:active {
+  appearance: none;
+  width: auto;
+  height: auto;
+  padding: 4px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: calc(11 * var(--claudian-font-px));
+  cursor: pointer;
+}
+
+.claudian-diff-more > button.claudian-diff-more-btn:hover {
+  color: var(--text-normal);
+  background: var(--background-modifier-hover);
+}
+
+.claudian-diff-more > button.claudian-diff-more-btn:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 1px;
 }
 
 .claudian-diff-no-changes {

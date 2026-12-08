@@ -8,6 +8,7 @@
  */
 
 import type { App, TFile } from 'obsidian';
+import * as path from 'path';
 
 import { escapeHTML } from './html';
 import { transformMarkdownSegments } from './markdownSegments';
@@ -41,27 +42,41 @@ function resolveImageFile(
   imagePath: string,
   options: Required<ReplaceImageEmbedsOptions>
 ): TFile | null {
+  // With a note context, resolve the embed through Obsidian's note-relative
+  // link resolution before the configured media-folder fallback.
+  if (options.sourcePath) {
+    const resolved = app.metadataCache.getFirstLinkpathDest(imagePath, options.sourcePath);
+    if (resolved) return resolved;
+  }
+
   let file = getVaultFileByPath(app, imagePath);
   if (file) return file;
 
   if (options.mediaFolder) {
-    const withFolder = `${options.mediaFolder}/${imagePath}`;
+    const { mediaFolder } = options;
+    const isVaultRelative = !path.posix.isAbsolute(mediaFolder) && !path.win32.isAbsolute(mediaFolder)
+      && !mediaFolder.split('/').includes('..');
+    const folder = isVaultRelative ? path.posix.normalize(mediaFolder).replace(/\/$/, '') : mediaFolder;
+    const withFolder = `${folder}/${imagePath}`;
     file = getVaultFileByPath(app, withFolder);
     if (file) return file;
   }
 
-  const resolved = app.metadataCache.getFirstLinkpathDest(imagePath, options.sourcePath);
-  if (resolved) return resolved;
+  if (options.sourcePath) {
+    return null;
+  }
 
-  return null;
+  return app.metadataCache.getFirstLinkpathDest(imagePath, options.sourcePath);
 }
 
+
+const DIMENSIONS_PATTERN = /^(\d+)(?:x(\d+))?$/;
 
 /** Supports formats: "100" (width only) or "100x200" (width x height) */
 function buildStyleAttribute(altText: string | undefined): string {
   if (!altText) return '';
 
-  const dimMatch = altText.match(/^(\d+)(?:x(\d+))?$/);
+  const dimMatch = altText.match(DIMENSIONS_PATTERN);
   if (!dimMatch) return '';
 
   const width = dimMatch[1];
@@ -79,10 +94,13 @@ function createImageHTML(
   altText: string | undefined
 ): string {
   const src = app.vault.getResourcePath(file);
-  const alt = escapeHTML(altText || file.basename);
+  // A size spec is not a description, so the file name stays the image's accessible name.
+  const alt = escapeHTML(altText && !DIMENSIONS_PATTERN.test(altText) ? altText : file.basename);
   const style = buildStyleAttribute(altText);
 
-  return `<span class="claudian-embedded-image"><img src="${escapeHTML(src)}" alt="${alt}" loading="lazy"${style}></span>`;
+  // Not lazy: Obsidian's render waits for every incomplete image, and a lazy image that is hidden,
+  // detached or far offscreen can stay deferred indefinitely and block the reply's render.
+  return `<span class="claudian-embedded-image"><img src="${escapeHTML(src)}" alt="${alt}"${style}></span>`;
 }
 
 function createFallbackHTML(wikilink: string): string {
@@ -109,7 +127,7 @@ export function replaceImageEmbedsWithHTML(
   app: App,
   options?: string | ReplaceImageEmbedsOptions
 ): string {
-  if (!app?.vault || !app?.metadataCache) {
+  if (!markdown.includes('![[') || !app?.vault || !app?.metadataCache) {
     return markdown;
   }
 

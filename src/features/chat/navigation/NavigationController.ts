@@ -4,6 +4,7 @@ import {
   scheduleAnimationFrame,
   type ScheduledAnimationFrame,
 } from '@/features/chat/utils/animationFrame';
+import { bindToOwnerDocument } from '@/features/chat/utils/ownerDocument';
 import type { ComposerInputElement } from '@/shared/composer-dropdown/types';
 
 /** Scroll speed in pixels per frame (~60fps = 480px/sec). */
@@ -22,7 +23,7 @@ export class NavigationController {
   private deps: NavigationControllerDeps;
   private scrollDirection: 'up' | 'down' | null = null;
   private animationFrame: ScheduledAnimationFrame | null = null;
-  private keyboardDocument: Document | null = null;
+  private unbindKeyboardDocument: (() => void) | null = null;
   private initialized = false;
   private disposed = false;
 
@@ -30,6 +31,7 @@ export class NavigationController {
   private boundMessagesKeydown: (e: KeyboardEvent) => void;
   private boundKeyup: (e: KeyboardEvent) => void;
   private boundInputKeydown: (e: KeyboardEvent) => void;
+  private readonly boundWindowBlur = () => this.stopScrolling();
 
   constructor(deps: NavigationControllerDeps) {
     this.deps = deps;
@@ -53,8 +55,17 @@ export class NavigationController {
 
     // Attach event listeners
     messagesEl.addEventListener('keydown', this.boundMessagesKeydown);
-    this.keyboardDocument = messagesEl.ownerDocument;
-    this.keyboardDocument.addEventListener('keyup', this.boundKeyup);
+    // Release and blur arrive through the window that holds the transcript, which zen can change.
+    this.unbindKeyboardDocument = bindToOwnerDocument(messagesEl, (doc) => {
+      const view = doc.defaultView;
+      doc.addEventListener('keyup', this.boundKeyup);
+      view?.addEventListener('blur', this.boundWindowBlur);
+      return () => {
+        this.stopScrolling();
+        doc.removeEventListener('keyup', this.boundKeyup);
+        view?.removeEventListener('blur', this.boundWindowBlur);
+      };
+    });
 
     // Use capture phase to run before other handlers
     inputEl.addEventListener('keydown', this.boundInputKeydown, { capture: true });
@@ -70,8 +81,8 @@ export class NavigationController {
     this.stopScrolling();
 
     // Always clean up document listener first (most important for preventing leaks)
-    this.keyboardDocument?.removeEventListener('keyup', this.boundKeyup);
-    this.keyboardDocument = null;
+    this.unbindKeyboardDocument?.();
+    this.unbindKeyboardDocument = null;
 
     // Element cleanup - may already be destroyed during view teardown
     const messagesEl = this.deps.getMessagesEl();
@@ -88,7 +99,9 @@ export class NavigationController {
 
   private handleMessagesKeydown(e: KeyboardEvent): void {
     const eventTarget = e.target as HTMLElement | null;
-    if (eventTarget?.classList?.contains('claudian-linked-content-picker-search')) return;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(eventTarget?.tagName ?? '')
+      || eventTarget?.isContentEditable
+      || eventTarget?.closest?.('[contenteditable]:not([contenteditable="false"])')) return;
 
     // Ignore if any modifier is held - allow system shortcuts (Ctrl+W, Cmd+W, etc.)
     if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
@@ -167,6 +180,11 @@ export class NavigationController {
     }
 
     this.scrollDirection = direction;
+    // Replace a running loop's pending frame so a reversal steps at once without a second loop.
+    if (this.animationFrame !== null) {
+      cancelScheduledAnimationFrame(this.animationFrame);
+      this.animationFrame = null;
+    }
     this.scrollLoop();
   }
 

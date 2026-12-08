@@ -1,9 +1,17 @@
+/** @vitest-environment jsdom */
+import '@/providers';
+
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+
+import { deferred } from '@test/helpers/ChatInputHarness';
 import { DEFAULT_CLAUDIAN_SETTINGS as DEFAULT_SETTINGS } from '@test/helpers/defaultSettings';
+import { grokEnvironmentHash, writeGrokCatalog } from '@test/helpers/providers/grokSettings';
 import { testClock } from '@test/helpers/testClock';
-import { Notice, TFile, TFolder } from 'obsidian';
+import { createWSLDistroFixture } from '@test/helpers/WSLProcessFixture';
+import { App, Events, Notice, type PluginManifest, TFile, TFolder, WorkspaceLeaf } from 'obsidian';
 
 import type { ConversationRepository } from '@/app/conversations/ConversationRepository';
-import { SessionSnapshotStore } from '@/app/conversations/SessionSnapshotStore';
 import { PinnedLinkedContentPathCoordinator } from '@/app/settings/PinnedLinkedContentPathCoordinator';
 import { ConversationPersistenceStore } from '@/app/storage/ConversationPersistenceStore';
 import type { SessionMetadataReadResult } from '@/app/storage/SessionStorage';
@@ -13,40 +21,108 @@ import type { ClaudianChatFeatureHost } from '@/composition/ClaudianFeatureHosts
 import type { ClaudianViews } from '@/composition/ClaudianViews';
 import { getDeviceSessionsPath } from '@/core/bootstrap/storagePaths';
 import { getInstallationKey as getHostnameKey } from '@/core/device/InstallationKey';
+import { endWithApp } from '@/core/process/appLifetimeProcesses';
+import { ProviderModelCatalogController } from '@/core/providers/models/ProviderModelCatalog';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import { ProviderSettingsCoordinator } from '@/core/providers/ProviderSettingsCoordinator';
 import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
 import { isVersionedRuntimeInputFingerprint } from '@/core/providers/settings/RuntimeInputFingerprint';
+import { LoopbackSessionToolServer } from '@/core/session-tools/LoopbackSessionToolServer';
 import { TOOL_SUBAGENT } from '@/core/tools/toolNames';
 import { type ClaudianSettings, type Conversation, type SessionMetadata, VIEW_TYPE_CLAUDIAN } from '@/core/types';
+import { ClaudianView } from '@/features/chat/ClaudianView';
+import { resolveSessionMentions } from '@/features/chat/composer/resolveSessionMentions';
+import { ConversationTitleGeneration } from '@/features/chat/conversation/ConversationTitleGeneration';
+import { SessionMessagingService } from '@/features/chat/session-messaging/SessionMessagingService';
+import { SessionRuntimePool } from '@/features/chat/sessions/SessionRuntimePool';
 import { ZenModeController } from '@/features/chat/zen/ZenModeController';
 import * as sdkSession from '@/providers/claude/history/ClaudeHistoryStore';
+import { createCodexModelCatalogCommit } from '@/providers/codex/app/CodexWorkspaceServices';
 import { CodexModelCatalogCoordinator } from '@/providers/codex/runtime/CodexModelCatalogCoordinator';
 import {
   getCodexProviderSettings,
   updateCodexProviderSettings,
 } from '@/providers/codex/settings';
-import { computeGrokEnvironmentHash } from '@/providers/grok/env/GrokSettingsReconciler';
 import { GrokCLIResolver } from '@/providers/grok/runtime/GrokCLIResolver';
 import { GrokModelCatalogCoordinator } from '@/providers/grok/runtime/GrokModelCatalogCoordinator';
 import { GrokModelDiscoveryService } from '@/providers/grok/runtime/GrokModelDiscoveryService';
 import {
   getGrokProviderSettings,
-  updateCurrentGrokCatalog,
   updateGrokProviderSettings,
 } from '@/providers/grok/settings';
 
 // Mock fs for ClaudianService
-jest.mock('fs');
+vi.mock('fs');
 
 // Now import the plugin after mocking
+import type { Mock, MockInstance } from 'vitest';
+
 import ClaudianPlugin from '@/main';
+
+
+
+function catalogWith(overrides: Partial<import('@/core/providers/models/ProviderModelCatalog').ProviderModelCatalog>) {
+  return Object.assign(new ProviderModelCatalogController({
+    providerName: 'Test',
+    store: {
+      read: () => ({ enabled: true, models: [], selectedIds: [], aliases: {} }),
+      write: async () => {}, notifyChatOptionsChanged: () => {},
+    },
+    discover: async () => ({ changed: false }),
+  }), overrides);
+}
 
 describe('ClaudianPlugin', () => {
   let plugin: ClaudianPlugin;
   let pluginInstances: ClaudianPlugin[];
-  let mockApp: any;
-  let mockManifest: any;
+  let mockApp: ReturnType<typeof createApp>;
+  let mockManifest: PluginManifest;
+
+  function createApp() {
+    const app = new App();
+    return Object.assign(app, {
+      vault: Object.assign(app.vault, {
+        on: vi.fn().mockReturnValue({ id: 'vault-event' }),
+        adapter: Object.assign(app.vault.adapter, {
+          basePath: '/test/vault',
+          exists: vi.fn<import('obsidian').DataAdapter['exists']>().mockResolvedValue(false),
+          read: vi.fn<import('obsidian').DataAdapter['read']>().mockResolvedValue(''),
+          write: vi.fn<import('obsidian').DataAdapter['write']>().mockResolvedValue(undefined),
+          remove: vi.fn<import('obsidian').DataAdapter['remove']>().mockResolvedValue(undefined),
+          mkdir: vi.fn<import('obsidian').DataAdapter['mkdir']>().mockResolvedValue(undefined),
+          list: vi.fn<import('obsidian').DataAdapter['list']>().mockResolvedValue({ files: [], folders: [] }),
+          stat: vi.fn<import('obsidian').DataAdapter['stat']>().mockResolvedValue(null),
+          rename: vi.fn<import('obsidian').DataAdapter['rename']>().mockResolvedValue(undefined),
+        }),
+      }),
+      workspace: Object.assign(app.workspace, {
+        layoutReady: true,
+        detachLeavesOfType: vi.fn(),
+        on: vi.fn().mockReturnValue({ id: 'workspace-event' }),
+        offref: vi.fn(),
+        trigger: vi.fn(),
+        onLayoutReady: vi.fn(),
+        getLeavesOfType: vi.fn().mockReturnValue([]),
+        getMostRecentLeaf: vi.fn().mockReturnValue(null),
+        getActiveViewOfType: vi.fn().mockReturnValue(null),
+        getRightLeaf: vi.fn().mockReturnValue({
+          setViewState: vi.fn().mockResolvedValue(undefined),
+        }),
+        getLeftLeaf: vi.fn().mockReturnValue({
+          setViewState: vi.fn().mockResolvedValue(undefined),
+        }),
+        getLeaf: vi.fn().mockReturnValue({
+          setViewState: vi.fn().mockResolvedValue(undefined),
+        }),
+        setActiveLeaf: vi.fn(),
+        revealLeaf: vi.fn(),
+      }),
+    });
+  }
+
+  function createUnopenedView<T extends Partial<ClaudianView>>(overrides: T) {
+    return Object.assign(new ClaudianView(new WorkspaceLeaf(), chatHostOf()), overrides);
+  }
 
   function createPlugin(): ClaudianPlugin {
     const instance = new ClaudianPlugin(mockApp, mockManifest);
@@ -76,7 +152,7 @@ describe('ClaudianPlugin', () => {
   }
 
   function getRegisteredCommand(commandId: string) {
-    const call = (plugin.addCommand as jest.Mock).mock.calls.find(
+    const call = (plugin.addCommand as Mock).mock.calls.find(
       ([config]) => config.id === commandId,
     );
 
@@ -103,11 +179,6 @@ describe('ClaudianPlugin', () => {
     return chatHostOf(target).executionPersistence;
   }
 
-  /** The runtime settings coordinator wired into the plugin's session metadata loader. */
-  function runtimeSettingsOf(target: ClaudianPlugin = plugin): any {
-    return (target as any).sessionMetadata.options.runtimeSettings;
-  }
-
   function getConversationPersistence(
     target: ClaudianPlugin,
   ): ConversationPersistenceStore {
@@ -127,9 +198,9 @@ describe('ClaudianPlugin', () => {
       lastActivityAt: number;
       [key: string]: unknown;
     }>
-  ): jest.SpyInstance {
+  ): MockInstance {
     const metadataById = new Map(metadata.map(item => [item.id, item]));
-    return jest.spyOn(SessionStorage.prototype, 'load')
+    return vi.spyOn(SessionStorage.prototype, 'load')
       .mockImplementation(async (id) => {
         const item = metadataById.get(id);
         return item
@@ -174,89 +245,97 @@ describe('ClaudianPlugin', () => {
   }
 
   beforeEach(() => {
+    // A relative SHELL means no login-shell executable is configured.
+    vi.stubEnv('SHELL', 'unconfigured-test-shell');
     pluginInstances = [];
     // Reset mocks
-    jest.restoreAllMocks();
-    jest.clearAllMocks();
-    jest.spyOn(sdkSession, 'locateSDKSession').mockImplementation(async (_vaultPath, sessionId) => ({
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.spyOn(sdkSession, 'locateSDKSession').mockImplementation(async (_vaultPath, sessionId) => ({
       availability: 'available',
       sessionPath: `/test/claude-project/${sessionId}.jsonl`,
     }));
-    jest.spyOn(sdkSession, 'locateSDKSessions').mockImplementation(async (_vaultPath, sessionIds) => new Map(
+    vi.spyOn(sdkSession, 'locateSDKSessions').mockImplementation(async (_vaultPath, sessionIds) => new Map(
       sessionIds.map(sessionId => [sessionId, {
         availability: 'available' as const,
         sessionPath: `/test/claude-project/${sessionId}.jsonl`,
       }]),
     ));
 
-    mockApp = {
-      vault: {
-        on: jest.fn().mockReturnValue({ id: 'vault-event' }),
-        adapter: {
-          basePath: '/test/vault',
-          exists: jest.fn().mockResolvedValue(false),
-          read: jest.fn().mockResolvedValue(''),
-          write: jest.fn().mockResolvedValue(undefined),
-          remove: jest.fn().mockResolvedValue(undefined),
-          mkdir: jest.fn().mockResolvedValue(undefined),
-          list: jest.fn().mockResolvedValue({ files: [], folders: [] }),
-          stat: jest.fn().mockResolvedValue(null),
-          rename: jest.fn().mockResolvedValue(undefined),
-        },
-      },
-      workspace: {
-        layoutReady: true,
-        detachLeavesOfType: jest.fn(),
-        on: jest.fn().mockReturnValue({ id: 'workspace-event' }),
-        offref: jest.fn(),
-        onLayoutReady: jest.fn(),
-        getLeavesOfType: jest.fn().mockReturnValue([]),
-        getMostRecentLeaf: jest.fn().mockReturnValue(null),
-        getActiveViewOfType: jest.fn().mockReturnValue(null),
-        getRightLeaf: jest.fn().mockReturnValue({
-          setViewState: jest.fn().mockResolvedValue(undefined),
-        }),
-        getLeftLeaf: jest.fn().mockReturnValue({
-          setViewState: jest.fn().mockResolvedValue(undefined),
-        }),
-        getLeaf: jest.fn().mockReturnValue({
-          setViewState: jest.fn().mockResolvedValue(undefined),
-        }),
-        setActiveLeaf: jest.fn(),
-        revealLeaf: jest.fn(),
-      },
-    };
+    mockApp = createApp();
 
     mockManifest = {
       id: 'claudian',
       name: 'Claudian',
-      version: '0.1.0',
+      version: '0.1.0', minAppVersion: '1.0.0', author: 'Test', description: '',
     };
 
     // Create plugin instance with mocked app
     plugin = createPlugin();
-    (plugin.loadData as jest.Mock).mockResolvedValue({});
+    (plugin.loadData as Mock).mockResolvedValue({});
+  });
+
+  it('ends launched processes when Obsidian hides its window or quits, not on a navigation it cancels', async () => {
+    const launched = () => {
+      const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, pid: 1, kill: vi.fn() });
+      endWithApp(child as unknown as ChildProcess);
+      return child;
+    };
+    const workspaceEvents = new Events();
+    Object.assign(mockApp.workspace, {
+      on: vi.fn(workspaceEvents.on.bind(workspaceEvents)),
+      offref: vi.fn(workspaceEvents.offref.bind(workspaceEvents)),
+    });
+    await plugin.onload();
+
+    const hidden = launched();
+    // Obsidian fires `beforeunload` for an external link it then opens elsewhere, keeping the window.
+    window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    expect(hidden.kill).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('pagehide'));
+    expect(hidden.kill).toHaveBeenCalledWith('SIGTERM');
+
+    // A quit whose save task never settles never hides the page.
+    const quitting = launched();
+    workspaceEvents.trigger('quit', {});
+    expect(quitting.kill).toHaveBeenCalledWith('SIGTERM');
+
+    plugin.onunload();
+    const afterUnload = launched();
+    window.dispatchEvent(new Event('pagehide'));
+    workspaceEvents.trigger('quit', {});
+    expect(afterUnload.kill).not.toHaveBeenCalled();
+    afterUnload.emit('exit');
+  });
+
+  it('owns the chat font scale on the window body from load until unload', async () => {
+    const scale = () => mockApp.workspace.containerEl.ownerDocument.body.style.getPropertyValue('--claudian-font-scale');
+    await plugin.onload();
+    expect(scale()).toBe('1');
+    await chatHostOf(plugin).mutateSettings(settings => { settings.chatFontScale = 90; });
+    expect(scale()).toBe('0.9');
+    plugin.onunload();
+    expect(scale()).toBe('');
   });
 
   it('publishes committed presentation settings to every view after persistence', async () => {
     await plugin.onload();
     const views = createPublishedViews();
-    const viewsSpy = jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue(views as never);
-    const zenReconcile = jest.spyOn(ZenModeController.prototype, 'reconcile');
+    const viewsSpy = vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue(views as never);
+    const zenReconcile = vi.spyOn(ZenModeController.prototype, 'reconcile');
     let finish!: () => void;
     let started!: () => void;
     const writing = new Promise<void>(resolve => { started = resolve; });
-    const persist = jest.spyOn(storageOf(plugin), 'saveClaudianSettings').mockImplementationOnce(async () => {
+    const persist = vi.spyOn(storageOf(plugin), 'saveClaudianSettings').mockImplementationOnce(async () => {
       started();
       await new Promise<void>(resolve => { finish = resolve; });
     });
     try {
       const change = chatHostOf(plugin).mutateSettings(settings => {
-        settings.showMessageTimestamps = !settings.showMessageTimestamps;
         settings.enableDualPane = !settings.enableDualPane;
         settings.hiddenCommands = ['test-command'];
-        settings.customContextLimits = { test: 1000 };
         settings.enableZenMode = !settings.enableZenMode;
+        settings.requireCommandOrControlEnterToSend = !settings.requireCommandOrControlEnterToSend;
       });
       await writing;
       for (const view of views) {
@@ -273,15 +352,15 @@ describe('ClaudianPlugin', () => {
       expect(zenReconcile).toHaveBeenCalledTimes(1);
       persist.mockRejectedValueOnce(new Error('disk unavailable'));
       await expect(chatHostOf(plugin).mutateSettings(settings => {
-        settings.showMessageTimestamps = !settings.showMessageTimestamps;
+        settings.enableDualPane = !settings.enableDualPane;
       })).rejects.toThrow('disk unavailable');
-      for (const view of views) expect(view.refreshMessageTimestamps).toHaveBeenCalledTimes(1);
+      for (const view of views) expect(view.refreshDualPaneLayout).toHaveBeenCalledTimes(1);
       persist.mockResolvedValueOnce(undefined);
-      views[0].refreshModelSelector.mockImplementationOnce(() => { throw new Error('view detached'); });
-      await expect(chatHostOf(plugin).mutateSettings(settings => { settings.customContextLimits = { test: 2000 }; }))
+      views[0].updateHiddenCommands.mockImplementationOnce(() => { throw new Error('view detached'); });
+      await expect(chatHostOf(plugin).mutateSettings(settings => { settings.hiddenCommands = ['other-command']; }))
         .rejects.toThrow('post-commit');
-      expect(views[1].refreshModelSelector).toHaveBeenCalledTimes(2);
-      expect(chatHostOf(plugin).getCommittedSettings().customContextLimits).toEqual({ test: 2000 });
+      expect(views[1].updateHiddenCommands).toHaveBeenCalledTimes(2);
+      expect(chatHostOf(plugin).getCommittedSettings().hiddenCommands).toEqual(['other-command']);
     } finally {
       viewsSpy.mockRestore();
       zenReconcile.mockRestore();
@@ -291,20 +370,22 @@ describe('ClaudianPlugin', () => {
 
   function createPublishedViews() {
     return [0, 1].map(() => ({
-      refreshMessageTimestamps: jest.fn(), refreshDualPaneLayout: jest.fn(),
-      updateHiddenCommands: jest.fn(), refreshModelSelector: jest.fn(),
-      notifyConversationListChanged: jest.fn(),
+      refreshDualPaneLayout: vi.fn(),
+      updateHiddenCommands: vi.fn(),
+      refreshSendKeyHints: vi.fn(),
+      notifyConversationListChanged: vi.fn(),
     }));
   }
 
   it.each([
     ['organization', (settings: ClaudianSettings) => { settings.sessionManagerOrganization = 'linked-content'; }],
     ['sort', (settings: ClaudianSettings) => { settings.sessionManagerSort = 'created'; }],
+    ['project order', (settings: ClaudianSettings) => { settings.projectOrder = ['research', 'launch']; }],
   ])('refreshes every view\'s session list when only session %s changes', async (_name, mutation) => {
     await plugin.onload();
     const views = createPublishedViews();
-    const viewsSpy = jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue(views as never);
-    const persist = jest.spyOn(storageOf(plugin), 'saveClaudianSettings').mockResolvedValueOnce(undefined);
+    const viewsSpy = vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue(views as never);
+    const persist = vi.spyOn(storageOf(plugin), 'saveClaudianSettings').mockResolvedValueOnce(undefined);
     try {
       await chatHostOf(plugin).mutateSettings(mutation);
       for (const view of views) {
@@ -319,6 +400,7 @@ describe('ClaudianPlugin', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     for (const instance of pluginInstances) {
       instance.onunload();
     }
@@ -330,19 +412,48 @@ describe('ClaudianPlugin', () => {
 
   describe('onload', () => {
     it.each([true, false])('migrates missing selected effort metadata after layout when enabled: %s', async enabled => {
-      const initialize = jest.spyOn(ProviderWorkspaceRegistry, 'ensureInitialized').mockResolvedValue(undefined);
-      const refresh = jest.fn().mockResolvedValue({ changed: true });
+      const initialize = vi.spyOn(ProviderWorkspaceRegistry, 'ensureInitialized').mockResolvedValue(undefined);
+      const refresh = vi.fn().mockResolvedValue({ changed: true });
       await plugin.onload();
       plugin.settings.providerConfigs.claude = {
         ...plugin.settings.providerConfigs.claude, enabled, visibleModels: ['sonnet'], discoveredModels: [],
       };
-      ProviderWorkspaceRegistry.setServices('claude', { modelCatalog: { refresh } as any });
+      ProviderWorkspaceRegistry.setServices('claude', { modelCatalog: catalogWith({ refresh }) });
       expect(refresh).not.toHaveBeenCalled();
       for (const [ready] of mockApp.workspace.onLayoutReady.mock.calls) ready();
-      await (plugin as any).modelMetadataMigration;
+      await plugin['modelMetadataMigration'];
       expect(initialize.mock.calls.filter(([, id, reason]) => id === 'claude' && reason === 'model-metadata-migration'))
         .toHaveLength(enabled ? 1 : 0);
       expect(refresh).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    });
+
+    // The distro fixture is a POSIX executable standing in for wsl.exe.
+    it.skipIf(process.platform === 'win32')('starts the metadata migration after the default WSL distro lookup that startup deferred', async () => {
+      const distros = await createWSLDistroFixture(Buffer.from('* Ubuntu  Running  2', 'utf16le'));
+      await distros.hold();
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+      onTestFinished(() => { Object.defineProperty(process, 'platform', platform); });
+      const initialize = vi.spyOn(ProviderWorkspaceRegistry, 'ensureInitialized').mockResolvedValue(undefined);
+      const refresh = vi.fn().mockResolvedValue({ changed: true });
+      installVaultFiles({ '.claudian/claudian-settings.json': JSON.stringify({ providerConfigs: {
+        codex: { enabled: true, environmentHash: 'old-hash', installationMethodsByHost: { [getHostnameKey()]: 'wsl' } },
+      } }) });
+      await plugin.onload();
+      plugin.settings.providerConfigs.claude = {
+        ...plugin.settings.providerConfigs.claude, enabled: true, visibleModels: ['sonnet'], discoveredModels: [],
+      };
+      ProviderWorkspaceRegistry.setServices('claude', { modelCatalog: catalogWith({ refresh }) });
+
+      for (const [ready] of mockApp.workspace.onLayoutReady.mock.calls) ready();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(initialize.mock.calls.filter(([, , reason]) => reason === 'model-metadata-migration')).toEqual([]);
+      await distros.release();
+      await plugin['modelMetadataMigration'];
+      expect(initialize.mock.calls.filter(([, id, reason]) => id === 'claude' && reason === 'model-metadata-migration'))
+        .toHaveLength(1);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(await distros.invocations()).toBe(1);
     });
 
     it.each(['run', 'before-layout', 'before-timer'])('defers obsolete input cleanup until after layout and respects unload: %s', async mode => {
@@ -356,36 +467,8 @@ describe('ClaudianPlugin', () => {
       for (const [ready] of mockApp.workspace.onLayoutReady.mock.calls) { ready(); ready(); }
       if (mode === 'before-timer') plugin.onunload();
       await new Promise(resolve => setTimeout(resolve, 5));
-      await (plugin as any).sessionInputCleanup;
+      await plugin['sessionInputCleanup'];
       expect(files.has(inputPath)).toBe(mode !== 'run');
-    });
-
-    it('defers snapshot maintenance, aborts it on unload, and joins it before shutdown', async () => {
-      let entered!: () => void;
-      const started = new Promise<void>(resolve => { entered = resolve; });
-      let release!: () => void;
-      const gate = new Promise<void>(resolve => { release = resolve; });
-      let signal: AbortSignal | undefined;
-      const sweep = jest.spyOn(SessionSnapshotStore.prototype, 'sweep').mockImplementation(async received => {
-        signal = received;
-        entered();
-        await gate;
-      });
-      try {
-        await plugin.onload();
-        expect(sweep).not.toHaveBeenCalled();
-        for (const [ready] of mockApp.workspace.onLayoutReady.mock.calls) ready();
-        await started;
-        plugin.onunload();
-        expect(signal?.aborted).toBe(true);
-        let stopped = false;
-        const shutdown = (plugin as any).applicationShutdownPromise.then(() => { stopped = true; });
-        await Promise.resolve();
-        expect(stopped).toBe(false);
-        release();
-        await shutdown;
-        expect(stopped).toBe(true);
-      } finally { release(); sweep.mockRestore(); }
     });
 
     it('joins an admitted input deletion on unload and leaves remaining inputs for the next launch', async () => {
@@ -407,7 +490,7 @@ describe('ClaudianPlugin', () => {
       await deleting;
       plugin.onunload();
       let stopped = false;
-      const shutdown = (plugin as any).applicationShutdownPromise.then(() => { stopped = true; });
+      const shutdown = plugin['applicationShutdownPromise']!.then(() => { stopped = true; });
       try {
         await new Promise(resolve => setTimeout(resolve, 0));
         expect(stopped).toBe(false);
@@ -429,17 +512,17 @@ describe('ClaudianPlugin', () => {
       await plugin.onload();
       for (const [ready] of mockApp.workspace.onLayoutReady.mock.calls) ready();
       await new Promise(resolve => setTimeout(resolve, 5));
-      await (plugin as any).sessionInputCleanup;
+      await plugin['sessionInputCleanup'];
       expect(files.has(inputPath)).toBe(true);
       expect(Notice).toHaveBeenCalledWith('Failed to clean up obsolete session files; will retry next launch');
       plugin.onunload();
-      await (plugin as any).applicationShutdownPromise;
+      await plugin['applicationShutdownPromise'];
       mockApp.workspace.onLayoutReady.mockClear();
       const nextPlugin = createPlugin();
       await nextPlugin.onload();
       for (const [ready] of mockApp.workspace.onLayoutReady.mock.calls) ready();
       await new Promise(resolve => setTimeout(resolve, 5));
-      await (nextPlugin as any).sessionInputCleanup;
+      await nextPlugin['sessionInputCleanup'];
       expect(files.has(inputPath)).toBe(false);
     });
 
@@ -459,10 +542,35 @@ describe('ClaudianPlugin', () => {
     it('should register the view', async () => {
       await plugin.onload();
 
-      expect((plugin.registerView as jest.Mock)).toHaveBeenCalledWith(
+      expect((plugin.registerView as Mock)).toHaveBeenCalledWith(
         VIEW_TYPE_CLAUDIAN,
         expect.any(Function)
       );
+    });
+
+    it('registers nothing and shuts down the late domains when unloaded while loading', async () => {
+      const storageReady = deferred<void>();
+      const initialize = SharedStorageService.prototype.initialize;
+      const held = vi.spyOn(SharedStorageService.prototype, 'initialize').mockImplementation(async function (this: SharedStorageService) {
+        await storageReady.promise;
+        return initialize.call(this);
+      });
+      try {
+        const loading = plugin.onload();
+        await vi.waitFor(() => expect(held).toHaveBeenCalled());
+        plugin.onunload();
+        storageReady.resolve();
+        await loading;
+        await plugin['applicationShutdownPromise'];
+
+        expect(plugin.registerView as Mock).not.toHaveBeenCalled();
+        expect(plugin.addCommand as Mock).not.toHaveBeenCalled();
+        expect(plugin.addSettingTab as Mock).not.toHaveBeenCalled();
+        expect(() => chatHostOf(plugin).sessionRuntimes.ensure({ conversationId: 'late', providerId: 'claude', draftModel: null }))
+          .toThrow('Session runtime pool is shutting down');
+      } finally {
+        held.mockRestore();
+      }
     });
 
     it('registers the file explorer context menu', async () => {
@@ -475,7 +583,7 @@ describe('ClaudianPlugin', () => {
       expect(plugin.registerEvent).toHaveBeenCalledWith({ id: 'workspace-event' });
     });
 
-    it('does not preload legacy tab metadata before a view claims migration', async () => {
+    it('completes onload without waiting for the history scan or loading session metadata', async () => {
       type EmptyMetadataScan = {
         records: [];
         complete: true;
@@ -492,26 +600,20 @@ describe('ClaudianPlugin', () => {
         createdAt: 1,
         lastActivityAt: 2,
       };
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const listSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockReturnValue(historyScan);
-      const loadSourceSpy = jest.spyOn(SessionStorage.prototype, 'load')
+      const loadSourceSpy = vi.spyOn(SessionStorage.prototype, 'load')
         .mockResolvedValue({
           metadata: restoredMetadata,
           needsMigration: false,
           source: 'device',
         });
-      (plugin.loadData as jest.Mock).mockResolvedValue({
-        tabManagerState: {
-          openTabs: [{ tabId: 'tab-1', conversationId: restoredMetadata.id }],
-          activeTabId: 'tab-1',
-        },
-      });
 
       const onloadPromise = plugin.onload();
       const completedBeforeHistoryScan = await completesWhilePending(onloadPromise);
       finishHistoryScan({ records: [], complete: true, invalidMetadataCount: 0 });
       await onloadPromise;
-      const cachedConversation = chatHostOf(plugin).getCachedConversation(restoredMetadata.id);
+      const cachedConversation = chatHostOf(plugin).getConversationMetadata(restoredMetadata.id);
       const didLoadRestoredMetadata = loadSourceSpy.mock.calls.some(
         ([id]) => id === restoredMetadata.id,
       );
@@ -534,48 +636,14 @@ describe('ClaudianPlugin', () => {
       const loadSourceSpy = mockMetadataSources(restoredMetadata);
 
       await plugin.onload();
-      expect(chatHostOf(plugin).getCachedConversation(restoredMetadata.id)).toBeNull();
+      expect(chatHostOf(plugin).getConversationMetadata(restoredMetadata.id)).toBeNull();
 
       await chatHostOf(plugin).ensureConversationMetadataLoaded([restoredMetadata.id]);
 
-      expect(chatHostOf(plugin).getCachedConversation(restoredMetadata.id)?.title)
+      expect(chatHostOf(plugin).getConversationMetadata(restoredMetadata.id)?.title)
         .toBe(restoredMetadata.title);
       expect(loadSourceSpy).toHaveBeenCalledWith(restoredMetadata.id);
       loadSourceSpy.mockRestore();
-    });
-
-    it('discards stale global tab state after a view-scoped restore succeeds', async () => {
-      const clearLegacyState = jest.spyOn(
-        SharedStorageService.prototype,
-        'clearTabManagerState',
-      ).mockResolvedValue(undefined);
-      (plugin.loadData as jest.Mock).mockResolvedValue({
-        tabManagerState: {
-          activeTabId: 'legacy-tab',
-          openTabs: [{ conversationId: null, tabId: 'legacy-tab' }],
-        },
-      });
-      mockApp.workspace.getLeavesOfType.mockReturnValue([{
-        getViewState: jest.fn().mockReturnValue({
-          state: {
-            tabWorkspace: {
-              version: 1,
-              activeTabId: 'view-tab',
-              openTabs: [{ conversationId: null, tabId: 'view-tab' }],
-            },
-          },
-        }),
-      }]);
-      await plugin.onload();
-
-      expect(clearLegacyState).toHaveBeenCalledTimes(1);
-      await expect(chatHostOf(plugin).claimLegacyTabManagerState()).resolves.toBeNull();
-      expect(clearLegacyState).toHaveBeenCalledTimes(1);
-
-      await chatHostOf(plugin).completeLegacyTabManagerStateMigration();
-
-      expect(clearLegacyState).toHaveBeenCalledTimes(1);
-      clearLegacyState.mockRestore();
     });
 
     it('publishes the remaining conversation metadata after layout readiness', async () => {
@@ -587,10 +655,10 @@ describe('ClaudianPlugin', () => {
         createdAt: 1,
         lastActivityAt: 2,
       };
-      mockApp.workspace.onLayoutReady = jest.fn((callback: () => void) => {
+      mockApp.workspace.onLayoutReady = vi.fn((callback: () => void) => {
         layoutCallbacks.push(callback);
       });
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const listSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockResolvedValue({
           records: deviceMetadataRecords(backgroundMetadata),
           complete: true,
@@ -599,13 +667,13 @@ describe('ClaudianPlugin', () => {
       const loadSourceSpy = mockMetadataSources(backgroundMetadata);
 
       await plugin.onload();
-      const beforeLayoutReady = chatHostOf(plugin).getCachedConversation(backgroundMetadata.id);
+      const beforeLayoutReady = chatHostOf(plugin).getConversationMetadata(backgroundMetadata.id);
       for (const ready of layoutCallbacks) ready();
       for (let attempt = 0; attempt < 10; attempt += 1) {
-        if (chatHostOf(plugin).getCachedConversation(backgroundMetadata.id)) break;
+        if (chatHostOf(plugin).getConversationMetadata(backgroundMetadata.id)) break;
         await new Promise(resolve => setTimeout(resolve, 1));
       }
-      const afterBackgroundLoad = chatHostOf(plugin).getCachedConversation(backgroundMetadata.id);
+      const afterBackgroundLoad = chatHostOf(plugin).getConversationMetadata(backgroundMetadata.id);
       const listCallCount = listSpy.mock.calls.length;
       listSpy.mockRestore();
       loadSourceSpy.mockRestore();
@@ -617,10 +685,10 @@ describe('ClaudianPlugin', () => {
 
     it('does not start the background metadata scan when unloaded before the scheduled load runs', async () => {
       const layoutCallbacks: Array<() => void> = [];
-      mockApp.workspace.onLayoutReady = jest.fn((callback: () => void) => {
+      mockApp.workspace.onLayoutReady = vi.fn((callback: () => void) => {
         layoutCallbacks.push(callback);
       });
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const scanSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockResolvedValue({ records: [], complete: true, invalidMetadataCount: 0 });
 
       await plugin.onload();
@@ -643,7 +711,7 @@ describe('ClaudianPlugin', () => {
         selectedModel: 'claude-code/retired-model',
       };
       await plugin.onload();
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const scanSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockImplementation(async (options) => {
           options?.onBatch?.(deviceMetadataRecords(deferredMetadata));
           return {
@@ -653,13 +721,13 @@ describe('ClaudianPlugin', () => {
           };
         });
       const loadSourceSpy = mockMetadataSources(deferredMetadata);
-      const notifyConversationListChanged = jest.fn();
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([{
+      const notifyConversationListChanged = vi.fn();
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView({
         notifyConversationListChanged,
-      } as any]);
-      const saveSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata');
-      await (plugin as any).sessionMetadata.loadRemaining();
-      expect(chatHostOf(plugin).getCachedConversation(deferredMetadata.id)?.selectedModel).toBe('claude-code/retired-model');
+      })]);
+      const saveSpy = vi.spyOn(getConversationPersistence(plugin), 'saveMetadata');
+      await plugin['sessionMetadata']['loadRemaining']();
+      expect(chatHostOf(plugin).getConversationMetadata(deferredMetadata.id)?.selectedModel).toBe('claude-code/retired-model');
       expect(saveSpy).not.toHaveBeenCalled();
       expect(notifyConversationListChanged).toHaveBeenCalledTimes(1);
       scanSpy.mockRestore();
@@ -669,17 +737,17 @@ describe('ClaudianPlugin', () => {
 
     it('recovers missing model metadata after the background session scan', async () => {
       await plugin.onload();
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const scanSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockResolvedValue({
           records: [],
           complete: true,
           invalidMetadataCount: 0,
         });
       const repository = repositoryOf(plugin);
-      const recoverySpy = jest.spyOn(repository, 'recoverMissingSelectedModels')
+      const recoverySpy = vi.spyOn(repository, 'recoverMissingSelectedModels')
         .mockResolvedValue([]);
 
-      await (plugin as any).sessionMetadata.loadRemaining();
+      await plugin['sessionMetadata']['loadRemaining']();
 
       expect(recoverySpy).toHaveBeenCalledTimes(1);
 
@@ -687,19 +755,18 @@ describe('ClaudianPlugin', () => {
       recoverySpy.mockRestore();
     });
 
-    it('recovers models from original metadata before persisting session invalidation', async () => {
+    it('recovers models from the scanned metadata session state', async () => {
       const metadata = {
-        id: 'codex-model-before-invalidation',
+        id: 'codex-model-recovery-source',
         providerId: 'codex' as const,
-        title: 'Codex model before invalidation',
+        title: 'Codex model recovery source',
         createdAt: 1,
         lastActivityAt: 2,
-        sessionId: 'thread-before-invalidation',
-        providerState: { threadId: 'thread-before-invalidation' },
+        sessionId: 'thread-recovery-source',
+        providerState: { threadId: 'thread-recovery-source' },
       };
       await plugin.onload();
-      runtimeSettingsOf(plugin).pendingEnvironmentInvalidationGenerations.set('codex', 1);
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const scanSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockResolvedValue({
           records: deviceMetadataRecords(metadata),
           complete: true,
@@ -710,47 +777,39 @@ describe('ClaudianPlugin', () => {
       const registeredSources: Conversation[] = [];
       const originalRegister = repository.registerHistoricalModelRecoverySources
         .bind(repository);
-      const registerSpy = jest.spyOn(repository, 'registerHistoricalModelRecoverySources')
+      const registerSpy = vi.spyOn(repository, 'registerHistoricalModelRecoverySources')
         .mockImplementation((...args: unknown[]) => {
           const sources = args[0] as readonly Conversation[];
           registeredSources.push(...sources);
           originalRegister(sources);
         });
-      const events: string[] = [];
-      const persistedRecoverySources: unknown[] = [];
-      const recoverySpy = jest.spyOn(repository, 'recoverMissingSelectedModels')
+      const recoverySources: unknown[] = [];
+      const recoverySpy = vi.spyOn(repository, 'recoverMissingSelectedModels')
         .mockImplementation(async () => {
-          events.push('recover');
+          recoverySources.push(repository.getMetadataSync(metadata.id)?.modelRecoverySource);
           return [];
         });
-      const persistSpy = jest.spyOn(repository, 'persistConversations')
-        .mockImplementation(async (...args: unknown[]) => {
-          const conversations = args[0] as readonly Conversation[];
-          events.push(`persist:${String(conversations[0]?.sessionId)}`);
-          persistedRecoverySources.push(conversations[0] ? repository.getSync(conversations[0].id)?.modelRecoverySource : undefined);
-        });
 
-      await (plugin as any).sessionMetadata.loadRemaining();
+      await plugin['sessionMetadata']['loadRemaining']();
 
       expect(registeredSources).toContainEqual(expect.objectContaining({
         id: metadata.id,
-        sessionId: 'thread-before-invalidation',
-        providerState: { threadId: 'thread-before-invalidation' },
+        sessionId: 'thread-recovery-source',
+        providerState: { threadId: 'thread-recovery-source' },
       }));
-      expect(events).toEqual(['recover', 'persist:null']);
-      expect(persistedRecoverySources).toEqual([{
-        sessionId: 'thread-before-invalidation',
-        providerState: { threadId: 'thread-before-invalidation' },
+      // Recovery reads the scanned metadata's original session state.
+      expect(recoverySources).toEqual([{
+        sessionId: 'thread-recovery-source',
+        providerState: { threadId: 'thread-recovery-source' },
       }]);
 
       scanSpy.mockRestore();
       loadSpy.mockRestore();
       registerSpy.mockRestore();
       recoverySpy.mockRestore();
-      persistSpy.mockRestore();
     });
 
-    it('invalidates restored and deferred sessions after a provider environment change', async () => {
+    it('keeps restored and deferred bindings when upgraded settings carry a changed environment', async () => {
       const restoredMetadata = {
         id: 'restored-environment-session',
         providerId: 'claude' as const,
@@ -776,26 +835,24 @@ describe('ClaudianPlugin', () => {
       ));
       mockApp.vault.adapter.read.mockImplementation(async (path: string) => {
         if (path === '.claudian/claudian-settings.json') {
+          // Pre-#1024 fingerprint, a scoped session fingerprint and a pending invalidation, all
+          // written by earlier versions, beside a moved native store.
           return JSON.stringify({
+            pendingProviderSessionInvalidations: { claude: 1 },
             providerConfigs: {
               claude: {
-                environmentHash: 'ANTHROPIC_BASE_URL=https://old.example.com',
-                environmentVariables: 'ANTHROPIC_BASE_URL=https://new.example.com',
+                environmentHash: 'CLAUDE_CONFIG_DIR=/old/claude-home',
+                sessionEnvironmentHash: 'runtime-input:v1:0000000000000000000000000000000000000000000000000000000000000000',
+                environmentVariables: 'CLAUDE_CONFIG_DIR=/new/claude-home',
               },
             },
           });
         }
         return '';
       });
-      (plugin.loadData as jest.Mock).mockResolvedValue({
-        tabManagerState: {
-          openTabs: [{ tabId: 'tab-1', conversationId: restoredMetadata.id }],
-          activeTabId: 'tab-1',
-        },
-      });
-      const loadSpy = jest.spyOn(SessionStorage.prototype, 'loadMetadata')
+      const loadSpy = vi.spyOn(SessionStorage.prototype, 'loadMetadata')
         .mockResolvedValue(restoredMetadata);
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const listSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockImplementation(async (options) => {
           options?.onBatch?.(deviceMetadataRecords(restoredMetadata, deferredMetadata));
           return {
@@ -810,346 +867,24 @@ describe('ClaudianPlugin', () => {
       );
 
       await plugin.onload();
-      await (plugin as any).sessionMetadata.loadRemaining();
+      await plugin['sessionMetadata']['loadRemaining']();
 
-      const restored = chatHostOf(plugin).getCachedConversation(restoredMetadata.id);
-      const deferred = chatHostOf(plugin).getCachedConversation(deferredMetadata.id);
+      const restored = chatHostOf(plugin).getConversationMetadata(restoredMetadata.id);
+      const deferred = chatHostOf(plugin).getConversationMetadata(deferredMetadata.id);
       loadSpy.mockRestore();
       listSpy.mockRestore();
       loadSourceSpy.mockRestore();
 
       expect(restored).toEqual(expect.objectContaining({
-        sessionId: null,
-        providerState: {
-          previousProviderSessionIds: ['restored-provider-session-id'],
-        },
+        sessionId: 'restored-session-id',
+        providerState: { providerSessionId: 'restored-provider-session-id' },
         resumeAtMessageId: 'restored-message-id',
       }));
       expect(deferred).toEqual(expect.objectContaining({
-        sessionId: null,
-        providerState: {
-          previousProviderSessionIds: ['deferred-provider-session-id'],
-        },
+        sessionId: 'deferred-session-id',
+        providerState: { providerSessionId: 'deferred-provider-session-id' },
         resumeAtMessageId: 'deferred-message-id',
       }));
-    });
-
-    it('preserves restored and deferred sessions for a reload-policy environment change', async () => {
-      const restoredMetadata = {
-        id: 'restored-reload-session',
-        providerId: 'claude' as const,
-        title: 'Restored reload session',
-        createdAt: 1,
-        lastActivityAt: 3,
-        sessionId: 'restored-session-id',
-        providerState: { providerSessionId: 'restored-provider-session-id' },
-      };
-      const deferredMetadata = {
-        id: 'deferred-reload-session',
-        providerId: 'claude' as const,
-        title: 'Deferred reload session',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'deferred-session-id',
-        providerState: { providerSessionId: 'deferred-provider-session-id' },
-      };
-      (plugin.loadData as jest.Mock).mockResolvedValue({
-        tabManagerState: {
-          openTabs: [{ tabId: 'tab-1', conversationId: restoredMetadata.id }],
-          activeTabId: 'tab-1',
-        },
-      });
-      const loadSpy = jest.spyOn(SessionStorage.prototype, 'loadMetadata')
-        .mockResolvedValue(restoredMetadata);
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(restoredMetadata, deferredMetadata));
-          return {
-            records: deviceMetadataRecords(restoredMetadata, deferredMetadata),
-            complete: true,
-            invalidMetadataCount: 0,
-          };
-        });
-      const loadSourceSpy = mockMetadataSources(
-        restoredMetadata,
-        deferredMetadata,
-      );
-      const claudeReconciler = ProviderRegistry.getSettingsReconciler('claude');
-      const reconcileSpy = jest.spyOn(claudeReconciler, 'reconcileModelWithEnvironment')
-        .mockReturnValue({ changed: true, invalidatedConversations: [] });
-      claudeReconciler.environmentSessionPolicy = 'reload';
-
-      try {
-        await plugin.onload();
-        await (plugin as any).sessionMetadata.loadRemaining();
-      } finally {
-        delete claudeReconciler.environmentSessionPolicy;
-        reconcileSpy.mockRestore();
-        loadSpy.mockRestore();
-        listSpy.mockRestore();
-        loadSourceSpy.mockRestore();
-      }
-
-      expect(chatHostOf(plugin).getCachedConversation(restoredMetadata.id)).toEqual(expect.objectContaining({
-        sessionId: 'restored-session-id',
-        providerState: { providerSessionId: 'restored-provider-session-id' },
-      }));
-      expect(chatHostOf(plugin).getCachedConversation(deferredMetadata.id)).toEqual(expect.objectContaining({
-        sessionId: 'deferred-session-id',
-        providerState: { providerSessionId: 'deferred-provider-session-id' },
-      }));
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude).toBeUndefined();
-    });
-
-    it('invalidates later metadata batches when the environment changes during the scan', async () => {
-      const firstMetadata = {
-        id: 'first-scanned-session',
-        providerId: 'claude' as const,
-        title: 'First scanned session',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'first-session-id',
-        providerState: { providerSessionId: 'first-provider-session-id' },
-      };
-      const laterMetadata = {
-        id: 'later-scanned-session',
-        providerId: 'claude' as const,
-        title: 'Later scanned session',
-        createdAt: 1,
-        lastActivityAt: 1,
-        sessionId: 'later-session-id',
-        providerState: { providerSessionId: 'later-provider-session-id' },
-      };
-      let markFirstBatchPublished!: () => void;
-      const firstBatchPublished = new Promise<void>((resolve) => {
-        markFirstBatchPublished = resolve;
-      });
-      let releaseLaterBatch!: () => void;
-      const laterBatchRelease = new Promise<void>((resolve) => {
-        releaseLaterBatch = resolve;
-      });
-
-      await plugin.onload();
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(firstMetadata));
-          markFirstBatchPublished();
-          await laterBatchRelease;
-          options?.onBatch?.(deviceMetadataRecords(laterMetadata));
-          return {
-            records: deviceMetadataRecords(firstMetadata, laterMetadata),
-            complete: true,
-            invalidMetadataCount: 0,
-          };
-        });
-      const loadSourceSpy = mockMetadataSources(firstMetadata, laterMetadata);
-
-      const load = (plugin as any).sessionMetadata.loadRemaining();
-      await firstBatchPublished;
-      await plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://changed-during-scan.example.com',
-      );
-      const pendingGeneration = plugin.settings.pendingProviderSessionInvalidations.claude;
-      releaseLaterBatch();
-      await load;
-
-      const first = chatHostOf(plugin).getCachedConversation(firstMetadata.id);
-      const later = chatHostOf(plugin).getCachedConversation(laterMetadata.id);
-      listSpy.mockRestore();
-      loadSourceSpy.mockRestore();
-
-      expect(first?.sessionId).toBeNull();
-      expect(first?.providerState).toEqual({
-        previousProviderSessionIds: ['first-provider-session-id'],
-      });
-      expect(later?.sessionId).toBeNull();
-      expect(later?.providerState).toEqual({
-        previousProviderSessionIds: ['later-provider-session-id'],
-      });
-      expect(pendingGeneration).toEqual(expect.any(Number));
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude)
-        .toBeUndefined();
-    });
-
-    it('waits for an environment metadata write before completing its scan generation', async () => {
-      const firstMetadata = {
-        id: 'pending-environment-write-session',
-        providerId: 'claude' as const,
-        title: 'Pending environment write session',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'pending-environment-write-session-id',
-        providerState: { providerSessionId: 'pending-environment-write-provider-session-id' },
-      };
-      const laterMetadata = {
-        id: 'later-environment-write-session',
-        providerId: 'claude' as const,
-        title: 'Later environment write session',
-        createdAt: 1,
-        lastActivityAt: 1,
-        sessionId: 'later-environment-write-session-id',
-        providerState: { providerSessionId: 'later-environment-write-provider-session-id' },
-      };
-      let markFirstBatchPublished!: () => void;
-      const firstBatchPublished = new Promise<void>((resolve) => {
-        markFirstBatchPublished = resolve;
-      });
-      let finishScan!: () => void;
-      const scanRelease = new Promise<void>((resolve) => {
-        finishScan = resolve;
-      });
-      let markEnvironmentWriteStarted!: () => void;
-      const environmentWriteStarted = new Promise<void>((resolve) => {
-        markEnvironmentWriteStarted = resolve;
-      });
-      let finishEnvironmentWrite!: () => void;
-      const environmentWriteRelease = new Promise<void>((resolve) => {
-        finishEnvironmentWrite = resolve;
-      });
-
-      await plugin.onload();
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(firstMetadata));
-          markFirstBatchPublished();
-          await scanRelease;
-          options?.onBatch?.(deviceMetadataRecords(laterMetadata));
-          return {
-            records: deviceMetadataRecords(firstMetadata, laterMetadata),
-            complete: true,
-            invalidMetadataCount: 0,
-          };
-        });
-      let blockedEnvironmentWrite = false;
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata')
-        .mockImplementation(async () => {
-          if (!blockedEnvironmentWrite) {
-            blockedEnvironmentWrite = true;
-            markEnvironmentWriteStarted();
-            await environmentWriteRelease;
-          }
-        });
-
-      const load = (plugin as any).sessionMetadata.loadRemaining();
-      await firstBatchPublished;
-      const apply = plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://pending-write.example.com',
-      );
-      await environmentWriteStarted;
-      const pendingGeneration = plugin.settings.pendingProviderSessionInvalidations.claude;
-      finishScan();
-      await load;
-
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude)
-        .toBe(pendingGeneration);
-
-      finishEnvironmentWrite();
-      await apply;
-      scanSpy.mockRestore();
-      saveMetadataSpy.mockRestore();
-
-      expect(pendingGeneration).toEqual(expect.any(Number));
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude)
-        .toBeUndefined();
-    });
-
-    it('keeps a pending provider invalidation after an incomplete metadata scan', async () => {
-      const settingsPath = '.claudian/claudian-settings.json';
-      const pendingGeneration = 11;
-      const deferredMetadata = {
-        id: 'incomplete-scan-session',
-        providerId: 'claude' as const,
-        title: 'Incomplete scan session',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'incomplete-scan-session-id',
-        providerState: { providerSessionId: 'incomplete-scan-provider-session-id' },
-      };
-      const files = installVaultFiles({
-        [settingsPath]: JSON.stringify({
-          pendingProviderSessionInvalidations: { claude: pendingGeneration },
-          providerConfigs: {
-            claude: {
-              environmentHash: 'ANTHROPIC_BASE_URL=https://same.example.com',
-              environmentVariables: 'ANTHROPIC_BASE_URL=https://same.example.com',
-            },
-          },
-        }),
-      });
-
-      await plugin.onload();
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(deferredMetadata));
-          return {
-            records: deviceMetadataRecords(deferredMetadata),
-            complete: false,
-            invalidMetadataCount: 0,
-          };
-        });
-      (plugin as any).sessionMetadata.pendingScan = false;
-
-      await (plugin as any).sessionMetadata.loadRemaining();
-
-      const persistedSettings = JSON.parse(files.get(settingsPath) ?? '{}');
-      scanSpy.mockRestore();
-
-      expect(persistedSettings.pendingProviderSessionInvalidations?.claude)
-        .toBe(pendingGeneration);
-      expect((plugin as any).sessionMetadata.loadedAll).toBe(false);
-    });
-
-    it('does not persist a background metadata shell deleted before reconciliation', async () => {
-      let finishScan!: () => void;
-      let markBatchPublished!: () => void;
-      const scanRelease = new Promise<void>((resolve) => {
-        finishScan = resolve;
-      });
-      const batchPublished = new Promise<void>((resolve) => {
-        markBatchPublished = resolve;
-      });
-      const backgroundMetadata = {
-        id: 'deleted-background-conversation',
-        providerId: 'claude' as const,
-        title: 'Deleted background conversation',
-        createdAt: 1,
-        lastActivityAt: 2,
-      };
-
-      await plugin.onload();
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan').mockImplementation(async (options) => {
-        options?.onBatch?.(deviceMetadataRecords(backgroundMetadata));
-        markBatchPublished();
-        await scanRelease;
-        return {
-          records: deviceMetadataRecords(backgroundMetadata),
-          complete: true,
-          invalidMetadataCount: 0,
-        };
-      });
-      const invalidateSpy = jest.spyOn(
-        ProviderSettingsCoordinator,
-        'invalidateConversationSessions',
-      ).mockImplementation((conversations) => [...conversations]);
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata');
-
-      const load = (plugin as any).sessionMetadata.loadRemaining();
-      await batchPublished;
-      await chatHostOf(plugin).deleteConversation(backgroundMetadata.id);
-      saveMetadataSpy.mockClear();
-      finishScan();
-      await load;
-      const invalidationCallCount = invalidateSpy.mock.calls.length;
-      const saveMetadataCallCount = saveMetadataSpy.mock.calls.length;
-      listSpy.mockRestore();
-      invalidateSpy.mockRestore();
-      saveMetadataSpy.mockRestore();
-
-      expect(invalidationCallCount).toBeGreaterThan(0);
-      expect(saveMetadataCallCount).toBe(0);
-      expect(chatHostOf(plugin).getCachedConversation(backgroundMetadata.id)).toBeNull();
     });
 
     it('suppresses metadata tombstoned after scanning but before source resolution', async () => {
@@ -1162,7 +897,7 @@ describe('ClaudianPlugin', () => {
       };
 
       await plugin.onload();
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const scanSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockImplementation(async (options) => {
           options?.onBatch?.(deviceMetadataRecords(tombstonedMetadata));
           return {
@@ -1171,13 +906,13 @@ describe('ClaudianPlugin', () => {
             invalidMetadataCount: 0,
           };
         });
-      const loadSpy = jest.spyOn(SessionStorage.prototype, 'load')
+      const loadSpy = vi.spyOn(SessionStorage.prototype, 'load')
         .mockResolvedValue(null);
 
-      await (plugin as any).sessionMetadata.loadRemaining();
+      await plugin['sessionMetadata']['loadRemaining']();
 
       expect(loadSpy).toHaveBeenCalledWith(tombstonedMetadata.id);
-      expect(chatHostOf(plugin).getCachedConversation(tombstonedMetadata.id)).toBeNull();
+      expect(chatHostOf(plugin).getConversationMetadata(tombstonedMetadata.id)).toBeNull();
 
       scanSpy.mockRestore();
       loadSpy.mockRestore();
@@ -1193,11 +928,11 @@ describe('ClaudianPlugin', () => {
       };
 
       await plugin.onload();
-      const shell = (plugin as any).sessionMetadata.createShell(
+      const shell = plugin['sessionMetadata'].createShell(
         tombstonedMetadata,
       );
       repositoryOf(plugin).mergeMetadataConversations([shell]);
-      const scanSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const scanSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockImplementation(async (options) => {
           options?.onBatch?.(deviceMetadataRecords(tombstonedMetadata));
           return {
@@ -1206,201 +941,437 @@ describe('ClaudianPlugin', () => {
             invalidMetadataCount: 0,
           };
         });
-      const loadSpy = jest.spyOn(SessionStorage.prototype, 'load')
+      const loadSpy = vi.spyOn(SessionStorage.prototype, 'load')
         .mockResolvedValue(null);
 
-      await (plugin as any).sessionMetadata.loadRemaining();
+      await plugin['sessionMetadata']['loadRemaining']();
 
-      expect(chatHostOf(plugin).getCachedConversation(tombstonedMetadata.id)).toBeNull();
+      expect(chatHostOf(plugin).getConversationMetadata(tombstonedMetadata.id)).toBeNull();
 
       scanSpy.mockRestore();
       loadSpy.mockRestore();
     });
 
-    it('retries a pending provider invalidation after unload and restart', async () => {
-      const settingsPath = '.claudian/claudian-settings.json';
-      const deferredMetadata = {
-        id: 'restart-deferred-session',
-        providerId: 'claude' as const,
-        title: 'Restart deferred session',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'restart-session-id',
-        providerState: { providerSessionId: 'restart-provider-session-id' },
-      };
-      const files = installVaultFiles({
-        [settingsPath]: JSON.stringify({
-          providerConfigs: {
-            claude: {
-              environmentHash: 'ANTHROPIC_BASE_URL=https://old.example.com',
-              environmentVariables: 'ANTHROPIC_BASE_URL=https://new.example.com',
-            },
-          },
-        }),
-      });
+  });
 
+  describe('history retention after reads', () => {
+    async function setupHistoryReads() {
       await plugin.onload();
-      const firstRunSettings = JSON.parse(files.get(settingsPath) ?? '{}');
-      const pendingGeneration = firstRunSettings.pendingProviderSessionInvalidations?.claude;
-
-      expect(pendingGeneration).toEqual(expect.any(Number));
-
-      plugin.onunload();
-      const restartedPlugin = createPlugin();
-      (restartedPlugin.loadData as jest.Mock).mockResolvedValue({});
-      const restartedSaveMetadataSpy = jest.spyOn(
-        ConversationPersistenceStore.prototype,
-        'saveMetadata',
-      );
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(deferredMetadata));
-          return {
-            records: deviceMetadataRecords(deferredMetadata),
-            complete: true,
-            invalidMetadataCount: 0,
-          };
-        });
-      const loadSourceSpy = mockMetadataSources(deferredMetadata);
-
-      await restartedPlugin.onload();
-      await (restartedPlugin as any).sessionMetadata.loadRemaining();
-
-      const restartedConversation = chatHostOf(restartedPlugin).getCachedConversation(deferredMetadata.id);
-      const persistedMetadata = JSON.parse(
-        files.get(
-          `${getDeviceSessionsPath(getHostnameKey())}/restart-deferred-session.meta.json`,
-        ) ?? '{}',
-      );
-      const restartedSettings = JSON.parse(files.get(settingsPath) ?? '{}');
-      const deferredInvalidationWrites = restartedSaveMetadataSpy.mock.calls.filter(
-        ([metadata]) => metadata.id === deferredMetadata.id,
-      );
-      listSpy.mockRestore();
-      loadSourceSpy.mockRestore();
-      restartedSaveMetadataSpy.mockRestore();
-
-      expect(restartedConversation?.sessionId).toBeNull();
-      expect(restartedConversation?.providerState).toEqual({
-        previousProviderSessionIds: ['restart-provider-session-id'],
+      const host = chatHostOf();
+      const repository = repositoryOf();
+      const at = testClock()().getTime();
+      const messages: Conversation['messages'] = [
+        { id: 'prompt', role: 'user', content: 'Inspect the note', timestamp: at },
+        { id: 'reply', role: 'assistant', content: 'Finished', timestamp: at, toolCalls: [
+          { id: 'tool', name: 'shell', input: {}, status: 'completed', result: 'Full tool output' },
+        ] },
+      ];
+      const hydrate = vi.fn(async () => ({ messages: structuredClone(messages) }));
+      vi.spyOn(ProviderRegistry, 'getConversationHistoryService').mockReturnValue({
+        hydrateConversationHistory: hydrate,
+        readNativeHistoryRevision: async () => null,
+        resolveSessionIdForConversation: conversation => conversation?.sessionId ?? null,
+        isPendingForkConversation: () => false,
+        buildForkProviderState: () => ({}),
       });
-      expect(persistedMetadata.sessionId).toBeNull();
-      expect(persistedMetadata.providerState).toEqual({
-        previousProviderSessionIds: ['restart-provider-session-id'],
-      });
-      expect(restartedSettings.pendingProviderSessionInvalidations?.claude).toBeUndefined();
-      expect(deferredInvalidationWrites).toHaveLength(1);
+      const ids = Array.from({ length: 5 }, (_, index) => `history-read-${index}`);
+      repository.replaceAll(ids.map(id => ({
+        id, providerId: 'codex', title: id, sessionId: id, messages: [], createdAt: at, lastActivityAt: at,
+      })));
+      return { host, repository, ids, hydrate, messages };
+    }
+
+    it.each(['read', 'last reply', 'mention', 'title'])('keeps no history after %s access', async kind => {
+      const { host, repository, ids, hydrate } = await setupHistoryReads();
+      const service = new SessionMessagingService({ getHost: () => host, getActiveConversationId: () => null, refreshModelControls: () => {} });
+      await host.mutateSettings(settings => { settings.enableAutoTitleGeneration = true; });
+      vi.spyOn(ProviderRegistry, 'resolveTitleGenerationSelection').mockReturnValue({ providerId: 'claude', model: 'haiku' });
+      const titles = new ConversationTitleGeneration({ host, getService: () => ({
+        generateTitle: async (id, _content, callback) => { await callback(id, { success: true, title: 'Generated' }); },
+        cancel() {},
+      }) });
+      try {
+        for (const id of ids) {
+          let result: string;
+          if (kind === 'read') {
+            const binding = service.bindSessionTools('caller');
+            result = (await binding.port.read({ sessionId: id }, new AbortController().signal)).content;
+            binding.dispose();
+          } else if (kind === 'last reply') {
+            result = await service.readLastReply(id);
+          } else if (kind === 'mention') {
+            result = (await resolveSessionMentions(host, `@[session](claudian-session:${id})`, new AbortController().signal)).references[0].id;
+          } else {
+            await titles.regenerate(id);
+            result = repository.getSummary(id)?.title ?? '';
+          }
+          expect(result).toContain(kind === 'mention' ? id : kind === 'title' ? 'Generated' : 'Finished');
+          expect(host.sessionRuntimes.get(id)).toBeNull();
+        }
+        // Each read hydrates storage again; a mention resolves from metadata and leaves the transcript to the agent.
+        expect(hydrate).toHaveBeenCalledTimes(kind === 'mention' ? 0 : ids.length);
+      } finally { await service.dispose(); }
     });
 
-    it('keeps a pending provider invalidation when a metadata write fails', async () => {
-      const settingsPath = '.claudian/claudian-settings.json';
-      const pendingGeneration = 7;
-      const deferredMetadata = {
-        id: 'failed-write-session',
-        providerId: 'claude' as const,
-        title: 'Failed write session',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'failed-write-session-id',
-        providerState: { providerSessionId: 'failed-write-provider-session-id' },
-      };
-      const files = installVaultFiles({
-        [settingsPath]: JSON.stringify({
-          pendingProviderSessionInvalidations: { claude: pendingGeneration },
-          providerConfigs: {
-            claude: {
-              environmentHash: 'ANTHROPIC_BASE_URL=https://same.example.com',
-              environmentVariables: 'ANTHROPIC_BASE_URL=https://same.example.com',
-            },
-          },
-        }),
-      });
+    it.each(['empty history', 'metadata the deferred scan has not admitted'])(
+      'resolves a mention of a session with %s and rejects an unknown session', async variant => {
+        const { host, ids, hydrate } = await setupHistoryReads();
+        hydrate.mockResolvedValue({ messages: [] });
+        const at = testClock()().getTime();
+        const pending = { id: 'history-unadmitted', providerId: 'codex' as const, title: 'Unadmitted', createdAt: at, lastActivityAt: at };
+        mockMetadataSources(pending);
+        const target = variant === 'empty history' ? { id: ids[0], title: ids[0] } : pending;
+        expect(host.getConversationMetadata(pending.id)).toBeNull();
+        const signal = new AbortController().signal;
 
-      await plugin.onload();
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(deferredMetadata));
-          return {
-            records: deviceMetadataRecords(deferredMetadata),
-            complete: true,
-            invalidMetadataCount: 0,
-          };
+        await expect(resolveSessionMentions(host, `Use @[Old](claudian-session:${target.id})`, signal)).resolves.toEqual({
+          text: `Use @"${target.title}"`,
+          references: [{ id: target.id, title: target.title, providerId: 'codex', updatedAt: new Date(at).toISOString() }],
         });
-      const loadSourceSpy = mockMetadataSources(deferredMetadata);
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata')
-        .mockRejectedValueOnce(new Error('metadata write failed'));
-      (plugin as any).sessionMetadata.pendingScan = false;
+        await expect(resolveSessionMentions(host, '@[Gone](claudian-session:history-missing)', signal))
+          .rejects.toThrow('Could not mention session "Gone": That session no longer exists.');
+      },
+    );
 
-      let loadError: unknown;
+    it('reads an open session from its model and reads storage once it is evicted', async () => {
+      const { host, ids, hydrate, messages } = await setupHistoryReads();
+      const runtime = host.sessionRuntimes.ensure({ conversationId: ids[0], providerId: 'codex', draftModel: null });
+      const model = await runtime.ensureModel();
+      expect(model.state.messages).toEqual(messages);
+      hydrate.mockClear();
+      expect((await host.getConversationById(ids[0]))?.messages).toEqual(messages);
+      expect(hydrate).not.toHaveBeenCalled();
+      runtime.notifyChanged();
+      await waitForCondition(() => runtime.peekModel === null);
+      expect(host.sessionRuntimes.get(ids[0])).toBe(runtime);
+      expect((await host.getConversationById(ids[0]))?.messages).toEqual(messages);
+      expect(hydrate).toHaveBeenCalledOnce();
+    });
+
+    it('reloads a retained session whose native history revision changed before it is shown again', async () => {
+      const { host, ids, hydrate, messages } = await setupHistoryReads();
+      let revision = 'before';
+      const service = ProviderRegistry.getConversationHistoryService('codex');
+      vi.spyOn(service, 'readNativeHistoryRevision').mockImplementation(async () => revision);
+      const pool = host.sessionRuntimes;
+      const identity = { conversationId: ids[0], providerId: 'codex', draftModel: null } as const;
+      const first = pool.acquire(identity, { reveal() {} }).attachment;
+      const model = await first.runtime.ensureModel();
+      pool.release(first);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(first.runtime.peekModel === model).toBe(true);
+
+      const external = { id: 'external', role: 'assistant' as const, content: 'Reply from the CLI', timestamp: messages[0].timestamp };
+      hydrate.mockImplementation(async () => ({ messages: [...structuredClone(messages), external] }));
+      revision = 'after';
+      // A recorded baseline is what makes the return checkable at all.
+      const revalidation = pool.revalidate(ids[0]);
+      expect(revalidation).not.toBeNull();
+      await revalidation;
+      expect(first.runtime.peekModel).toBeNull();
+      const second = pool.acquire(identity, { reveal() {} }).attachment;
+      expect((await second.runtime.ensureModel()).state.messages.at(-1)).toEqual(external);
+      pool.release(second);
+    });
+
+    async function prepareHeldHistoryRelease() {
+      const fixture = await setupHistoryReads();
+      const pool = fixture.host.sessionRuntimes;
+      if (!(pool instanceof SessionRuntimePool)) throw new Error('Expected the composed session runtime pool');
+      const id = fixture.ids[0];
+      const runtime = pool.ensure({ conversationId: id, providerId: 'codex', draftModel: null });
+      const model = await runtime.ensureModel();
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      const released = deferred<boolean>();
+      const release = fixture.repository.releaseHistory.bind(fixture.repository);
+      vi.spyOn(fixture.repository, 'releaseHistory').mockImplementationOnce(async (conversationId, eligible) => {
+        started.resolve();
+        await finish.promise;
+        const result = await release(conversationId, eligible);
+        released.resolve(result);
+        return result;
+      });
+      return { ...fixture, pool, id, runtime, model, started, finish, released };
+    }
+
+    it.each(['reattach', 'work'] as const)('preserves the model when %s interrupts a held release', async action => {
+      const h = await prepareHeldHistoryRelease();
+      const finishWork = deferred<void>();
+      let attachment: ReturnType<typeof h.pool.acquire>['attachment'] | undefined;
+      let work: Promise<void> | undefined;
       try {
-        await (plugin as any).sessionMetadata.loadRemaining();
-      } catch (error) {
-        loadError = error;
+        h.runtime.notifyChanged();
+        await h.started.promise;
+        if (action === 'reattach') {
+          attachment = h.pool.acquire({ conversationId: h.id, providerId: 'codex', draftModel: null }, { reveal() {} }).attachment;
+        } else {
+          work = h.runtime.turns.run(() => finishWork.promise);
+        }
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(h.runtime.peekModel === h.model).toBe(true);
+
+        h.finish.resolve();
+        await expect(h.released.promise).resolves.toBe(false);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(h.runtime.peekModel === h.model).toBe(true);
+        expect(h.model.state.messages).toEqual(h.messages);
+
+        if (attachment) h.pool.release(attachment);
+        finishWork.resolve();
+        await work;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        // A viewed session enters the retention budget; a headless settled session can release again.
+        expect(h.runtime.peekModel === h.model).toBe(action === 'reattach');
+      } finally {
+        h.finish.resolve();
+        finishWork.resolve();
+        if (attachment) h.pool.release(attachment);
+        await work;
       }
-      listSpy.mockRestore();
-      loadSourceSpy.mockRestore();
-      saveMetadataSpy.mockRestore();
+    });
 
-      expect(loadError).toEqual(new Error('metadata write failed'));
-      const persistedSettings = JSON.parse(files.get(settingsPath) ?? '{}');
-      expect(persistedSettings.pendingProviderSessionInvalidations?.claude)
-        .toBe(pendingGeneration);
+    it.each(['retire', 'shutdown'] as const)('joins an in-flight history release before %s completes', async action => {
+      const h = await prepareHeldHistoryRelease();
+      let completion: Promise<void> | undefined;
+      let completed = false;
+      try {
+        h.runtime.notifyChanged();
+        await h.started.promise;
+        completion = (action === 'retire' ? h.pool.retire(h.id) : h.pool.dispose())
+          .then(() => { completed = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(completed).toBe(false);
+        expect(h.runtime.peekModel === h.model).toBe(true);
 
-      await plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://next.example.com',
-      );
+        h.finish.resolve();
+        await h.released.promise;
+        await completion;
+        expect(completed).toBe(true);
+        expect(h.runtime.peekModel).toBeNull();
+        expect(h.pool.get(h.id)).toBeNull();
+      } finally {
+        h.finish.resolve();
+        await completion;
+      }
+    });
 
-      const settingsAfterEnvironmentChange = JSON.parse(files.get(settingsPath) ?? '{}');
-      expect(settingsAfterEnvironmentChange.pendingProviderSessionInvalidations?.claude)
-        .toEqual(expect.any(Number));
+    it('returns both overlapping read snapshots and keeps no history', async () => {
+      const { host, ids, hydrate, messages } = await setupHistoryReads();
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      hydrate.mockImplementationOnce(async () => { started.resolve(); await finish.promise; return { messages }; });
+      const first = host.getConversationById(ids[0]);
+      await started.promise;
+      const second = host.getConversationById(ids[0]);
+      finish.resolve();
+      const snapshots = await Promise.all([first, second]);
+      expect(snapshots.map(snapshot => snapshot?.messages)).toEqual([messages, messages]);
+    });
+
+    it('preserves a runtime that starts hydrating during an unowned history read', async () => {
+      const { host, ids, hydrate, messages } = await setupHistoryReads();
+      const started = deferred<void>();
+      const finish = deferred<void>();
+      hydrate.mockImplementationOnce(async () => { started.resolve(); await finish.promise; return { messages }; });
+      const reading = host.getConversationById(ids[0]);
+      await started.promise;
+      const { attachment } = host.sessionRuntimes.acquire({ conversationId: ids[0], providerId: 'codex', draftModel: null }, { reveal() {} });
+      const loading = attachment.runtime.ensureModel();
+      finish.resolve();
+      const [snapshot, model] = await Promise.all([reading, loading]);
+      expect(snapshot?.messages).toEqual(messages);
+      expect(model.state.messages).toEqual(messages);
+      // The reader and the session each own their copy.
+      expect(snapshot?.messages).not.toBe(model.state.messages);
+    });
+
+    it('publishes a pooled session attention change to views as status, not as a list change', async () => {
+      const { host, ids } = await setupHistoryReads();
+      const { attachment } = host.sessionRuntimes.acquire({ conversationId: ids[0], providerId: 'codex', draftModel: null }, { reveal() {} });
+      const view = createUnopenedView({ notifyConversationListChanged: vi.fn(), notifySessionStatusChanged: vi.fn() });
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([view]);
+      attachment.runtime.attention.setActionRequired(true);
+      expect(view.notifySessionStatusChanged).toHaveBeenCalledTimes(1);
+      expect(view.notifyConversationListChanged).not.toHaveBeenCalled();
+    });
+
+    it("releases a detached model after another reader's hydration fails without reporting its error again", async () => {
+      const { host, repository, ids } = await setupHistoryReads();
+      const pool = host.sessionRuntimes;
+      if (!(pool instanceof SessionRuntimePool)) throw new Error('Expected the composed session runtime pool');
+      await repository.update(ids[0], { usage: {
+        model: 'gpt-5.4', inputTokens: 1, contextTokens: 1, contextWindow: 200_000, percentage: 1,
+      } });
+      const attachments = ids.slice(0, 4).map(conversationId => pool.acquire(
+        { conversationId, providerId: 'codex', draftModel: null }, { reveal() {} },
+      ).attachment);
+      const runtime = attachments[0].runtime;
+      const model = runtime.model;
+      // The first presentation has reserved a model while another reader starts its history load.
+      // Three more recently viewed models fill the configured retention budget when detached.
+      for (const attachment of attachments.slice(1)) await attachment.runtime.ensureModel();
+      const writeStarted = deferred<void>();
+      const failWrite = deferred<void>();
+      const failure = new Error('Model metadata write failed');
+      const write = mockApp.vault.adapter.write as Mock;
+      const originalWrite = write.getMockImplementation()!;
+      write.mockImplementationOnce(async () => {
+        writeStarted.resolve();
+        await failWrite.promise;
+        throw failure;
+      });
+      const reading = repository.loadHistory(ids[0]).then(() => null, (error: unknown) => error);
+      const releaseStarted = deferred<void>();
+      const releaseFinished = deferred<{ released: boolean } | { error: unknown }>();
+      const releaseHistory = repository.releaseHistory.bind(repository);
+      vi.spyOn(repository, 'releaseHistory').mockImplementation((id, canRelease) => {
+        const result = releaseHistory(id, canRelease);
+        if (id === ids[0]) {
+          releaseStarted.resolve();
+          void result.then(released => releaseFinished.resolve({ released }), error => releaseFinished.resolve({ error }));
+        }
+        return result;
+      });
+      try {
+        expect(await Promise.race([writeStarted.promise.then(() => 'writing'), reading.then(() => 'read finished')])).toBe('writing');
+        for (const attachment of attachments) pool.release(attachment);
+        await releaseStarted.promise;
+        expect(runtime.peekModel === model).toBe(true);
+        failWrite.resolve();
+        expect(await reading).toBe(failure);
+        const outcome = await releaseFinished.promise;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(Notice).not.toHaveBeenCalledWith('Session state could not be saved. It remains in memory.');
+        expect(outcome).toEqual({ released: true });
+        expect(runtime.peekModel).toBeNull();
+      } finally {
+        failWrite.resolve();
+        await reading;
+        write.mockImplementation(originalWrite);
+      }
     });
 
   });
 
   describe('onunload', () => {
-    it('should complete without error', async () => {
-      await plugin.onload();
-
-      expect(() => plugin.onunload()).not.toThrow();
-    });
-
     it('disposes the application execution lifecycle registry', async () => {
       await plugin.onload();
-      const disposeSpy = jest.spyOn(
+      const disposeSpy = vi.spyOn(
         plugin.executionLifecycleRegistry,
         'dispose',
       );
 
       plugin.onunload();
-      await (plugin as any).applicationShutdownPromise;
+      await plugin['applicationShutdownPromise'];
 
       expect(disposeSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('drains views before disposing execution and workspace resources', async () => {
+    it('fences session tools synchronously and joins the service before provider teardown', async () => {
       await plugin.onload();
+      const host = (plugin as unknown as { chatHost: ClaudianChatFeatureHost }).chatHost;
+      const binding = host.bindSessionTools('caller');
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const dispose = vi.spyOn(SessionMessagingService.prototype, 'dispose').mockReturnValueOnce(pending);
+      const disposeWorkspaces = vi.spyOn(ProviderWorkspaceRegistry, 'disposeInitialized');
+      plugin.onunload();
+      try {
+        await expect(binding.port.list({ includeProviders: false, limit: 50 }, new AbortController().signal)).rejects.toThrow('shutting down');
+        await waitForCondition(() => dispose.mock.calls.length > 0);
+        expect(disposeWorkspaces).not.toHaveBeenCalled();
+      } finally {
+        release();
+        await plugin['applicationShutdownPromise'];
+        dispose.mockRestore();
+        disposeWorkspaces.mockRestore();
+      }
+    });
+
+    it.each([false, true])('closes the session endpoint after workspace cleanup settles (failure: %s)', async fails => {
+      await plugin.onload();
+      expect(plugin.providerHost.sessionToolEndpoint).toBeInstanceOf(LoopbackSessionToolServer);
+      let finishWorkspace!: () => void;
+      const workspaceCleanup = new Promise<void>((resolve, reject) => {
+        finishWorkspace = () => fails ? reject(new Error('workspace cleanup failed')) : resolve();
+      });
+      const disposeWorkspaces = vi.spyOn(ProviderWorkspaceRegistry, 'disposeInitialized')
+        .mockReturnValueOnce(workspaceCleanup);
+      let finishClose!: () => void;
+      const close = vi.spyOn(LoopbackSessionToolServer.prototype, 'close')
+        .mockImplementationOnce(() => new Promise<void>(resolve => { finishClose = resolve; }));
+      let stopped = false;
+      plugin.onunload();
+      const shutdown = plugin['applicationShutdownPromise']!.then(() => { stopped = true; });
+      try {
+        await waitForCondition(() => disposeWorkspaces.mock.calls.length > 0);
+        expect(close).not.toHaveBeenCalled();
+        finishWorkspace();
+        await waitForCondition(() => close.mock.calls.length > 0);
+        expect(stopped).toBe(false);
+        finishClose();
+        await shutdown;
+        expect(stopped).toBe(true);
+        expect(close).toHaveBeenCalledTimes(1);
+      } finally {
+        finishWorkspace();
+        finishClose?.();
+        close.mockRestore();
+        disposeWorkspaces.mockRestore();
+      }
+    });
+
+    it('releases workspaces and the endpoint when native archive cleanup fails', async () => {
+      await plugin.onload();
+      const failure = new Error('archive cleanup failed');
+      vi.spyOn(plugin['nativeSessionArchives'], 'dispose').mockRejectedValueOnce(failure);
+      const disposeWorkspaces = vi.spyOn(ProviderWorkspaceRegistry, 'disposeInitialized');
+      const close = vi.spyOn(LoopbackSessionToolServer.prototype, 'close');
+
+      plugin.onunload();
+      await expect(plugin['applicationShutdownPromise']).rejects.toBe(failure);
+
+      expect(disposeWorkspaces).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(disposeWorkspaces.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]);
+    });
+
+    it('drains views and detached sessions before disposing execution and workspace resources', async () => {
+      await plugin.onload();
+      const pool = chatHostOf().sessionRuntimes;
+      const { attachment } = pool.acquire({ conversationId: 'detached', providerId: 'claude', draftModel: null }, { reveal: () => undefined });
+      let finishSession!: () => void;
+      let turnSignal!: AbortSignal;
+      const turn = attachment.runtime.turns.run(signal => {
+        turnSignal = signal;
+        return new Promise<void>(resolve => { finishSession = resolve; });
+      });
+      pool.release(attachment);
+      const disposeSession = vi.spyOn(attachment.runtime, 'dispose');
       let resolveViewDrain!: () => void;
       const viewDrain = new Promise<void>((resolve) => {
         resolveViewDrain = resolve;
       });
-      const prepareForPluginUnload = jest.fn(() => viewDrain);
+      const prepareForPluginUnload = vi.fn(() => viewDrain);
       mockApp.workspace.getLeavesOfType.mockImplementation((type: string) => type === VIEW_TYPE_CLAUDIAN ? [{
         view: {
           prepareForPluginUnload,
-          getTabManager: jest.fn(),
+          getTabManager: vi.fn(),
         },
       }] : []);
-      const disposeExecution = jest.spyOn(
+      const disposeExecution = vi.spyOn(
         plugin.executionLifecycleRegistry,
         'dispose',
       ).mockResolvedValue(undefined);
-      const disposeWorkspaces = jest.spyOn(
+      const disposeWorkspaces = vi.spyOn(
         ProviderWorkspaceRegistry,
         'disposeInitialized',
       ).mockResolvedValue(undefined);
 
       plugin.onunload();
+      expect(turnSignal.aborted).toBe(true);
+      expect(attachment.runtime.acceptsIntents).toBe(false);
       await Promise.resolve();
 
       expect(prepareForPluginUnload).toHaveBeenCalledTimes(1);
@@ -1408,7 +1379,12 @@ describe('ClaudianPlugin', () => {
       expect(disposeWorkspaces).not.toHaveBeenCalled();
 
       resolveViewDrain();
-      await (plugin as any).applicationShutdownPromise;
+      await waitForCondition(() => disposeSession.mock.calls.length > 0);
+      expect(disposeExecution).not.toHaveBeenCalled();
+      expect(disposeWorkspaces).not.toHaveBeenCalled();
+      finishSession();
+      await turn;
+      await plugin['applicationShutdownPromise'];
 
       expect(disposeExecution).toHaveBeenCalledTimes(1);
       expect(disposeWorkspaces).toHaveBeenCalledTimes(1);
@@ -1420,11 +1396,11 @@ describe('ClaudianPlugin', () => {
 
   describe('activateView', () => {
     it('should reveal existing leaf if view already exists', async () => {
-      const focusActiveInput = jest.fn();
+      const focusActiveInput = vi.fn();
       const mockLeaf = {
         id: 'existing-leaf',
         view: {
-          getTabManager: jest.fn(),
+          getTabManager: vi.fn(),
           focusActiveInput,
         },
       };
@@ -1438,11 +1414,11 @@ describe('ClaudianPlugin', () => {
     });
 
     it('focuses a newly revealed right-sidebar chat even when the root editor stays most recent', async () => {
-      const focusActiveInput = jest.fn();
+      const focusActiveInput = vi.fn();
       const mockRightLeaf = {
-        setViewState: jest.fn().mockResolvedValue(undefined),
+        setViewState: vi.fn().mockResolvedValue(undefined),
         view: {
-          getTabManager: jest.fn(),
+          getTabManager: vi.fn(),
           focusActiveInput,
         },
       };
@@ -1467,13 +1443,13 @@ describe('ClaudianPlugin', () => {
 
     it('does not reclaim focus when another leaf activates during cold view setup', async () => {
       let resolveViewSetup!: () => void;
-      const focusActiveInput = jest.fn();
+      const focusActiveInput = vi.fn();
       const mockRightLeaf = {
-        setViewState: jest.fn().mockImplementation(() => new Promise<void>((resolve) => {
+        setViewState: vi.fn().mockImplementation(() => new Promise<void>((resolve) => {
           resolveViewSetup = resolve;
         })),
         view: {
-          getTabManager: jest.fn(),
+          getTabManager: vi.fn(),
           focusActiveInput,
         },
       };
@@ -1487,7 +1463,7 @@ describe('ClaudianPlugin', () => {
         }
         return eventRef;
       });
-      mockApp.workspace.offref = jest.fn((eventRef: object) => {
+      mockApp.workspace.offref = vi.fn((eventRef: object) => {
         activeLeafListeners.delete(eventRef);
       });
 
@@ -1506,7 +1482,7 @@ describe('ClaudianPlugin', () => {
 
     it('should create new leaf in left sidebar when chatViewPlacement is left-sidebar', async () => {
       const mockLeftLeaf = {
-        setViewState: jest.fn().mockResolvedValue(undefined),
+        setViewState: vi.fn().mockResolvedValue(undefined),
       };
       mockApp.workspace.getLeavesOfType.mockReturnValue([]);
       mockApp.workspace.getLeftLeaf.mockReturnValue(mockLeftLeaf);
@@ -1536,7 +1512,7 @@ describe('ClaudianPlugin', () => {
 
     it('should create new leaf in main editor area when chatViewPlacement is main-tab', async () => {
       const mockMainLeaf = {
-        setViewState: jest.fn().mockResolvedValue(undefined),
+        setViewState: vi.fn().mockResolvedValue(undefined),
       };
       mockApp.workspace.getLeavesOfType.mockReturnValue([]);
       mockApp.workspace.getLeaf.mockReturnValue(mockMainLeaf);
@@ -1578,11 +1554,11 @@ describe('ClaudianPlugin', () => {
       );
 
       // The written content should include state fields
-      const writeCall = (mockApp.vault.adapter.write as jest.Mock).mock.calls.find(
+      const writeCall = mockApp.vault.adapter.write.mock.calls.find(
         ([path]) => path === '.claudian/claudian-settings.json'
       );
       expect(writeCall).toBeDefined();
-      const content = JSON.parse(writeCall[1]);
+      const content = JSON.parse(writeCall![1]);
       expect(content).not.toHaveProperty('activeConversationId');
       expect(content).toHaveProperty('providerConfigs.claude.environmentHash');
       expect(content).not.toHaveProperty('enableBlocklist');
@@ -1597,16 +1573,16 @@ describe('ClaudianPlugin', () => {
       await plugin.onload();
       const events: string[] = [];
       const repository = repositoryOf(plugin);
-      jest.spyOn(repository, 'reconcileSelectedModels').mockImplementation(async () => {
+      vi.spyOn(repository, 'reconcileSelectedModels').mockImplementation(async () => {
         events.push('reconcile');
         return [];
       });
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([{
-        refreshModelSelector: jest.fn(() => events.push('refresh')),
-      } as any]);
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView({
+        refreshModelSelector: vi.fn(() => events.push('refresh')),
+      })]);
 
       chatHostOf(plugin).notifyProviderChatOptionsChanged('claude');
-      await (plugin as any).providerChatOptions.tail;
+      await plugin['providerChatOptions']['queue'].settled();
 
       expect(events).toEqual(['reconcile', 'refresh']);
     });
@@ -1614,15 +1590,15 @@ describe('ClaudianPlugin', () => {
     it('does not refresh model selectors when durable reconciliation fails', async () => {
       await plugin.onload();
       const repository = repositoryOf(plugin);
-      jest.spyOn(repository, 'reconcileSelectedModels')
+      vi.spyOn(repository, 'reconcileSelectedModels')
         .mockRejectedValue(new Error('disk full'));
-      const refreshModelSelector = jest.fn();
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([{
+      const refreshModelSelector = vi.fn();
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView({
         refreshModelSelector,
-      } as any]);
+      })]);
 
       chatHostOf(plugin).notifyProviderChatOptionsChanged('claude');
-      await (plugin as any).providerChatOptions.tail;
+      await plugin['providerChatOptions']['queue'].settled();
 
       expect(refreshModelSelector).not.toHaveBeenCalled();
     });
@@ -1655,14 +1631,14 @@ describe('ClaudianPlugin', () => {
       await plugin.onload();
       const events: string[] = [];
       const repository = repositoryOf(plugin);
-      jest.spyOn(repository, 'reconcileSelectedModels').mockImplementation(async () => {
+      vi.spyOn(repository, 'reconcileSelectedModels').mockImplementation(async () => {
         events.push('reconcile');
         return [];
       });
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([{
-        invalidateProviderCommandCaches: jest.fn(() => events.push('invalidate')),
-        refreshModelSelector: jest.fn(() => events.push('refresh')),
-      } as any]);
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView({
+        invalidateProviderCommandCaches: vi.fn(() => events.push('invalidate')),
+        refreshModelSelector: vi.fn(() => events.push('refresh')),
+      })]);
 
       await plugin.providerHost.applyEnvironmentVariables(
         'provider:claude',
@@ -1676,8 +1652,8 @@ describe('ClaudianPlugin', () => {
     it('lets an initialized transition owner resolve CLI without reinitializing services', async () => {
       await plugin.onload();
       const cliResolver = {
-        reset: jest.fn(),
-        resolveFromSettings: jest.fn().mockReturnValue('/owned/codex'),
+        reset: vi.fn(),
+        resolveFromSettings: vi.fn().mockReturnValue('/owned/codex'),
       };
       ProviderWorkspaceRegistry.setServices('codex', { cliResolver });
 
@@ -1693,10 +1669,10 @@ describe('ClaudianPlugin', () => {
     it('does not initialize a cold provider for transition-owner CLI resolution', async () => {
       await plugin.onload();
       ProviderWorkspaceRegistry.setServices('grok', undefined);
-      const initialize = jest.fn(async () => ({
+      const initialize = vi.fn(async () => ({
         cliResolver: {
-          reset: jest.fn(),
-          resolveFromSettings: jest.fn().mockReturnValue('/cold/grok'),
+          reset: vi.fn(),
+          resolveFromSettings: vi.fn().mockReturnValue('/cold/grok'),
         },
       }));
       ProviderWorkspaceRegistry.register('grok', { initialize });
@@ -1714,7 +1690,7 @@ describe('ClaudianPlugin', () => {
         enabled: true,
       });
       const runner = {
-        run: jest.fn(async ({ args }: { args: string[] }) => (
+        run: vi.fn(async ({ args }: { args: string[] }) => (
           args[0] === '--version'
             ? { exitCode: 0, stdout: 'grok 1.0' }
             : {
@@ -1723,11 +1699,11 @@ describe('ClaudianPlugin', () => {
             }
         )),
       };
-      const service = new GrokModelDiscoveryService(plugin.providerHost, {
+      const service = new GrokModelDiscoveryService(plugin.providerHost.getRuntimeHost('grok'), {
         runner,
         probe: { discover: async () => { throw new Error('Method not found'); } },
       });
-      const coordinator = new GrokModelCatalogCoordinator(plugin.providerHost, service);
+      const coordinator = new GrokModelCatalogCoordinator(plugin.providerHost.getRuntimeHost('grok'), service);
       const cliResolver = new GrokCLIResolver();
       ProviderWorkspaceRegistry.setServices('grok', {
         cliResolver,
@@ -1760,15 +1736,19 @@ describe('ClaudianPlugin', () => {
         supportedReasoningEfforts: [],
       };
       const discovery = {
-        discoverModels: jest.fn().mockResolvedValue({
+        discoverModels: vi.fn().mockResolvedValue({
           kind: 'completed',
           models: [discoveredModel],
         }),
       };
-      const coordinator = new CodexModelCatalogCoordinator(plugin.providerHost, discovery);
+      const coordinator = new CodexModelCatalogCoordinator(
+        plugin.providerHost.getRuntimeHost('codex'),
+        discovery,
+        createCodexModelCatalogCommit(plugin.providerHost),
+      );
       const cliResolver = {
-        reset: jest.fn(),
-        resolveFromSettings: jest.fn().mockReturnValue('/owned/codex'),
+        reset: vi.fn(),
+        resolveFromSettings: vi.fn().mockReturnValue('/owned/codex'),
       };
       ProviderWorkspaceRegistry.setServices('codex', {
         cliResolver,
@@ -1790,6 +1770,77 @@ describe('ClaudianPlugin', () => {
       await refresh;
     });
 
+    describe('Codex catalog commits', () => {
+      const settingsPath = '.claudian/claudian-settings.json';
+      const discoveredModel = {
+        defaultReasoningEffort: 'medium',
+        defaultServiceTier: null,
+        description: 'Committed model',
+        displayName: 'Committed model',
+        inputModalities: ['text' as const],
+        isDefault: true,
+        model: 'committed-model',
+        serviceTiers: [],
+        supportedReasoningEfforts: [{ value: 'medium', description: 'Balanced' }],
+      };
+
+      async function prepareCodexCatalog(beforeResult?: () => void) {
+        const files = installVaultFiles({});
+        await plugin.onload();
+        // Only selected models persist, so select the model the catalog will list.
+        updateCodexProviderSettings(plugin.settings, { enabled: true, visibleModels: ['committed-model'] });
+        // A raw runtime ID that model normalization encodes once the catalog lists it.
+        Object.assign(plugin.settings, { settingsProvider: 'codex', model: 'committed-model' });
+        ProviderWorkspaceRegistry.setServices('codex', {
+          cliResolver: { reset: vi.fn(), resolveFromSettings: vi.fn().mockReturnValue('/owned/codex') },
+        });
+        const coordinator = new CodexModelCatalogCoordinator(
+          plugin.providerHost.getRuntimeHost('codex'),
+          {
+            discoverModels: vi.fn(async () => {
+              beforeResult?.();
+              return { kind: 'completed' as const, models: [discoveredModel] };
+            }),
+          },
+          createCodexModelCatalogCommit(plugin.providerHost),
+        );
+        const writes = () => mockApp.vault.adapter.write.mock.calls
+          .filter(([path]) => path === settingsPath);
+        return { coordinator, files, writes, writesBefore: writes().length };
+      }
+
+      it('rejects a catalog whose fingerprint went stale during discovery without writing', async () => {
+        const { coordinator, files, writes, writesBefore } = await prepareCodexCatalog(() => {
+          updateCodexProviderSettings(plugin.settings, { environmentVariables: 'OPENAI_API_KEY=rotated' });
+        });
+        const persistedBefore = files.get(settingsPath);
+
+        await expect(coordinator.refresh()).resolves.toMatchObject({ refreshed: false, retryable: true });
+
+        expect(writes()).toHaveLength(writesBefore);
+        expect(files.get(settingsPath)).toBe(persistedBefore);
+        expect(getCodexProviderSettings(plugin.settings).discoveredModels).toEqual([]);
+        expect(plugin.settings.model).toBe('committed-model');
+        await coordinator.dispose();
+      });
+
+      it('persists an accepted catalog and the selection normalization it enables in one write', async () => {
+        const { coordinator, files, writes, writesBefore } = await prepareCodexCatalog();
+
+        await expect(coordinator.refresh()).resolves.toMatchObject({ refreshed: true });
+
+        expect(writes()).toHaveLength(writesBefore + 1);
+        const persisted = JSON.parse(files.get(settingsPath)!);
+        expect(persisted.model).toBe('openai-codex/committed-model');
+        expect(persisted.providerConfigs.codex.selectedModels.map((model: { model: string }) => model.model))
+          .toEqual(['committed-model']);
+        expect(plugin.settings.model).toBe('openai-codex/committed-model');
+        expect(getCodexProviderSettings(plugin.settings).discoveredModels.map(model => model.model))
+          .toEqual(['committed-model']);
+        await coordinator.dispose();
+      });
+    });
+
     it('recovers the committed environment before surfacing a post-commit publication failure', async () => {
       await plugin.onload();
       updateGrokProviderSettings(plugin.settings, {
@@ -1797,25 +1848,21 @@ describe('ClaudianPlugin', () => {
         environmentVariables: 'GROK_PROFILE=old',
       });
       const publicationError = new Error('post-commit publication failed');
-      const invalidateSpy = jest.spyOn(
-        repositoryOf(plugin),
-        'invalidateProviderSessions',
-      ).mockImplementationOnce(() => {
-        throw publicationError;
-      });
-      const markStale = jest.fn();
+      const publishSpy = vi.spyOn(plugin['chatViews'], 'publishSettings')
+        .mockRejectedValueOnce(publicationError);
+      const markStale = vi.fn();
       const unregister = plugin.executionLifecycleRegistry.registerTransitionHook('grok', {
         beforeTransition: () => markStale(),
       });
       ProviderWorkspaceRegistry.setServices('grok', {
-        modelCatalog: { markStale } as any,
+        modelCatalog: catalogWith({ markStale }),
       });
-      const invalidateProviderCommandCaches = jest.fn();
-      const refreshModelSelector = jest.fn();
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([{
+      const invalidateProviderCommandCaches = vi.fn();
+      const refreshModelSelector = vi.fn();
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView({
         invalidateProviderCommandCaches,
         refreshModelSelector,
-      } as any]);
+      })]);
       const initialGeneration = plugin.executionLifecycleRegistry
         .getProviderGeneration('grok');
 
@@ -1833,7 +1880,6 @@ describe('ClaudianPlugin', () => {
         expect(refreshModelSelector).toHaveBeenCalledTimes(1);
         expect(plugin.executionLifecycleRegistry.getProviderGeneration('grok'))
           .toBe(initialGeneration + 1);
-        expect(invalidateSpy).toHaveBeenCalledTimes(1);
         expect(firstError).toBe(publicationError);
 
         await plugin.providerHost.applyEnvironmentVariables('provider:grok', 'GROK_PROFILE=next');
@@ -1842,125 +1888,9 @@ describe('ClaudianPlugin', () => {
         expect(markStale).toHaveBeenCalledTimes(2);
         expect(plugin.executionLifecycleRegistry.getProviderGeneration('grok'))
           .toBe(initialGeneration + 2);
-        expect(invalidateSpy).toHaveBeenCalledTimes(2);
       } finally {
         unregister();
-        invalidateSpy.mockRestore();
-      }
-    });
-
-    it('retains a committed invalidation generation when publication fails before invalidation', async () => {
-      await plugin.onload();
-      (plugin as any).sessionMetadata.loadedAll = true;
-      const conversation = await chatHostOf(plugin).createConversation({
-        providerId: 'claude',
-        sessionId: 'pre-invalidation-session',
-      });
-      const publicationError = new Error('invalidation publication failed');
-      const invalidateSpy = jest.spyOn(
-        ProviderSettingsCoordinator,
-        'invalidateConversationSessions',
-      ).mockImplementationOnce(() => {
-        throw publicationError;
-      });
-      const initialGeneration = plugin.executionLifecycleRegistry
-        .getProviderGeneration('claude');
-
-      try {
-        await expect(plugin.providerHost.applyEnvironmentVariables(
-          'provider:claude',
-          'ANTHROPIC_BASE_URL=https://publication-failed.example.com',
-        )).rejects.toBe(publicationError);
-
-        const generation = plugin.settings.pendingProviderSessionInvalidations.claude;
-        expect(generation).toEqual(expect.any(Number));
-        expect(runtimeSettingsOf(plugin).pendingEnvironmentInvalidationGenerations.get('claude'))
-          .toBe(generation);
-        expect(runtimeSettingsOf(plugin).blockedEnvironmentInvalidationGenerations.get('claude'))
-          .toBe(generation);
-        expect(chatHostOf(plugin).getConversationSync(conversation.id)!.sessionId).toBe('pre-invalidation-session');
-        const persistedFailureSettings = JSON.parse(
-          [...mockApp.vault.adapter.write.mock.calls]
-            .reverse()
-            .find(([path]: [string]) => path === '.claudian/claudian-settings.json')?.[1]
-            ?? '{}',
-        );
-        expect(persistedFailureSettings.pendingProviderSessionInvalidations?.claude)
-          .toBe(generation);
-        expect(plugin.executionLifecycleRegistry.getProviderGeneration('claude'))
-          .toBe(initialGeneration + 1);
-
-        await plugin.providerHost.applyEnvironmentVariables(
-          'provider:claude',
-          'ANTHROPIC_BASE_URL=https://publication-retry.example.com',
-        );
-
-        expect(chatHostOf(plugin).getConversationSync(conversation.id)!.sessionId).toBeNull();
-        expect(plugin.settings.pendingProviderSessionInvalidations.claude).toBeUndefined();
-        expect(runtimeSettingsOf(plugin).pendingEnvironmentInvalidationGenerations.has('claude')).toBe(false);
-        expect(runtimeSettingsOf(plugin).blockedEnvironmentInvalidationGenerations.has('claude')).toBe(false);
-        expect(invalidateSpy).toHaveBeenCalledTimes(2);
-        expect(plugin.executionLifecycleRegistry.getProviderGeneration('claude'))
-          .toBe(initialGeneration + 2);
-      } finally {
-        invalidateSpy.mockRestore();
-      }
-    });
-
-    it('keeps invalidation pending until every invalidated metadata write succeeds', async () => {
-      await plugin.onload();
-      (plugin as any).sessionMetadata.loadedAll = true;
-      const first = await chatHostOf(plugin).createConversation({
-        providerId: 'claude',
-        sessionId: 'partial-write-first',
-      });
-      const second = await chatHostOf(plugin).createConversation({
-        providerId: 'claude',
-        sessionId: 'partial-write-second',
-      });
-      const metadataError = new Error('partial invalidation metadata write failed');
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata')
-        .mockResolvedValueOnce(undefined)
-        .mockRejectedValueOnce(metadataError);
-
-      try {
-        await expect(plugin.providerHost.applyEnvironmentVariables(
-          'provider:claude',
-          'ANTHROPIC_BASE_URL=https://partial-write.example.com',
-        )).rejects.toBe(metadataError);
-
-        const generation = plugin.settings.pendingProviderSessionInvalidations.claude;
-        expect(chatHostOf(plugin).getConversationSync(first.id)!.sessionId).toBeNull();
-        expect(chatHostOf(plugin).getConversationSync(second.id)!.sessionId).toBeNull();
-        expect(generation).toEqual(expect.any(Number));
-        expect(runtimeSettingsOf(plugin).pendingEnvironmentInvalidationGenerations.get('claude'))
-          .toBe(generation);
-        expect(runtimeSettingsOf(plugin).blockedEnvironmentInvalidationGenerations.get('claude'))
-          .toBe(generation);
-        const persistedFailureSettings = JSON.parse(
-          [...mockApp.vault.adapter.write.mock.calls]
-            .reverse()
-            .find(([path]: [string]) => path === '.claudian/claudian-settings.json')?.[1]
-            ?? '{}',
-        );
-        expect(persistedFailureSettings.pendingProviderSessionInvalidations?.claude)
-          .toBe(generation);
-
-        await plugin.providerHost.applyEnvironmentVariables(
-          'provider:claude',
-          'ANTHROPIC_BASE_URL=https://partial-write-retry.example.com',
-        );
-
-        const retriedMetadata = saveMetadataSpy.mock.calls.slice(2).map(([metadata]) => metadata);
-        expect(retriedMetadata).toEqual(expect.arrayContaining([
-          expect.objectContaining({ id: first.id, sessionId: null }),
-          expect.objectContaining({ id: second.id, sessionId: null }),
-        ]));
-        expect(plugin.settings.pendingProviderSessionInvalidations.claude).toBeUndefined();
-        expect(runtimeSettingsOf(plugin).pendingEnvironmentInvalidationGenerations.has('claude')).toBe(false);
-        expect(runtimeSettingsOf(plugin).blockedEnvironmentInvalidationGenerations.has('claude')).toBe(false);
-      } finally {
-        saveMetadataSpy.mockRestore();
+        publishSpy.mockRestore();
       }
     });
 
@@ -1970,7 +1900,7 @@ describe('ClaudianPlugin', () => {
         enabled: true,
         environmentVariables: 'GROK_PROFILE=old',
       });
-      updateCurrentGrokCatalog(plugin.settings, {
+      writeGrokCatalog(plugin.settings, {
         defaultModelId: 'old-model',
         fingerprint: 'old-catalog',
         models: [{
@@ -1982,7 +1912,7 @@ describe('ClaudianPlugin', () => {
         refreshedAt: 1,
       });
       updateGrokProviderSettings(plugin.settings, {
-        environmentHash: computeGrokEnvironmentHash(plugin.settings),
+        environmentHash: grokEnvironmentHash(plugin.settings),
       });
       const committed = structuredClone(getGrokProviderSettings(plugin.settings));
       let contextAtRelease: ReturnType<typeof getGrokProviderSettings> | null = null;
@@ -2019,162 +1949,6 @@ describe('ClaudianPlugin', () => {
       unregister();
     });
 
-    it('does not leak failed Claude invalidation into live or deferred conversations', async () => {
-      await plugin.onload();
-      const live = await chatHostOf(plugin).createConversation({
-        providerId: 'claude',
-        sessionId: 'live-session',
-      });
-      live.providerState = {
-        providerSessionId: 'live-provider-session',
-        previousProviderSessionIds: ['live-previous-session'],
-      };
-      live.resumeAtMessageId = 'live-resume-message';
-      await chatHostOf(plugin).updateConversation(live.id, { providerState: live.providerState, resumeAtMessageId: live.resumeAtMessageId });
-      const deferredMetadata = {
-        id: 'deferred-failed-environment',
-        providerId: 'claude' as const,
-        title: 'Deferred failed environment',
-        createdAt: 1,
-        lastActivityAt: 2,
-        sessionId: 'deferred-session',
-        providerState: {
-          providerSessionId: 'deferred-provider-session',
-          previousProviderSessionIds: ['deferred-previous-session'],
-        },
-        resumeAtMessageId: 'deferred-resume-message',
-      };
-      let markBatchPublished!: () => void;
-      const batchPublished = new Promise<void>(resolve => { markBatchPublished = resolve; });
-      let finishScan!: () => void;
-      const scanRelease = new Promise<void>(resolve => { finishScan = resolve; });
-      const scanSpy = jest.spyOn(storageOf(plugin).sessions, 'scan')
-        .mockImplementation(async (options) => {
-          options?.onBatch?.(deviceMetadataRecords(deferredMetadata));
-          markBatchPublished();
-          await scanRelease;
-          return {
-            complete: false,
-            invalidMetadataCount: 0,
-            records: deviceMetadataRecords(deferredMetadata),
-          };
-        });
-      const loadSourceSpy = mockMetadataSources(deferredMetadata);
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata');
-      let markWriteStarted!: () => void;
-      const writeStarted = new Promise<void>(resolve => { markWriteStarted = resolve; });
-      let rejectWrite!: (error: Error) => void;
-      const failedWrite = new Promise<void>((_resolve, reject) => { rejectWrite = reject; });
-      let shouldFailSettingsWrite = true;
-      mockApp.vault.adapter.write.mockImplementation(async (path: string) => {
-        if (path === '.claudian/claudian-settings.json' && shouldFailSettingsWrite) {
-          shouldFailSettingsWrite = false;
-          markWriteStarted();
-          await failedWrite;
-        }
-      });
-      let stateAtRelease: {
-        blocked: boolean;
-        deferredSessionId: string | null | undefined;
-        liveSessionId: string | null;
-        pending: unknown;
-      } | null = null;
-      const afterTransition = jest.fn(() => {
-        stateAtRelease = {
-          blocked: runtimeSettingsOf(plugin).blockedEnvironmentInvalidationGenerations.has('claude'),
-          deferredSessionId: chatHostOf(plugin).getCachedConversation(deferredMetadata.id)?.sessionId,
-          liveSessionId: chatHostOf(plugin).getConversationSync(live.id)!.sessionId,
-          pending: plugin.settings.pendingProviderSessionInvalidations.claude,
-        };
-      });
-      const unregister = plugin.executionLifecycleRegistry.registerTransitionHook('claude', {
-        afterTransition,
-      });
-
-      const writeError = new Error('environment settings write failed');
-      const apply = plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://failed.example.com',
-      ).catch(error => error);
-      await writeStarted;
-      const scan = (plugin as any).sessionMetadata.loadRemaining();
-      await batchPublished;
-      rejectWrite(writeError);
-      expect(await apply).toBe(writeError);
-      finishScan();
-      await scan;
-
-      const deferred = chatHostOf(plugin).getCachedConversation(deferredMetadata.id);
-      expect(afterTransition).toHaveBeenCalledTimes(1);
-      expect(stateAtRelease).toEqual({
-        blocked: false,
-        deferredSessionId: 'deferred-session',
-        liveSessionId: 'live-session',
-        pending: undefined,
-      });
-      expect(chatHostOf(plugin).getConversationSync(live.id)).toEqual(expect.objectContaining({
-        sessionId: 'live-session',
-        providerState: {
-          providerSessionId: 'live-provider-session',
-          previousProviderSessionIds: ['live-previous-session'],
-        },
-        resumeAtMessageId: 'live-resume-message',
-      }));
-      expect(deferred).toEqual(expect.objectContaining({
-        sessionId: 'deferred-session',
-        providerState: deferredMetadata.providerState,
-        resumeAtMessageId: 'deferred-resume-message',
-      }));
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude).toBeUndefined();
-      expect(runtimeSettingsOf(plugin).pendingEnvironmentInvalidationGenerations.has('claude')).toBe(false);
-      expect(runtimeSettingsOf(plugin).blockedEnvironmentInvalidationGenerations.has('claude')).toBe(false);
-      expect(saveMetadataSpy).not.toHaveBeenCalledWith(expect.objectContaining({
-        id: deferredMetadata.id,
-        sessionId: null,
-      }));
-      expect(mockApp.vault.adapter.write.mock.calls.filter(
-        ([path]: [string]) => path === '.claudian/claudian-settings.json',
-      )).toHaveLength(1);
-
-      const invalidateSpy = jest.spyOn(
-        ProviderSettingsCoordinator,
-        'invalidateConversationSessions',
-      );
-      saveMetadataSpy.mockClear();
-      await plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://retry.example.com',
-      );
-
-      expect(invalidateSpy).toHaveBeenCalledTimes(1);
-      expect(chatHostOf(plugin).getConversationSync(live.id)?.sessionId).toBeNull();
-      expect(chatHostOf(plugin).getConversationSync(live.id)?.providerState).toEqual({
-        previousProviderSessionIds: [
-          'live-previous-session',
-          'live-provider-session',
-        ],
-      });
-      expect(live.resumeAtMessageId).toBe('live-resume-message');
-      expect(chatHostOf(plugin).getConversationSync(deferredMetadata.id)?.sessionId).toBeNull();
-      expect(chatHostOf(plugin).getConversationSync(deferredMetadata.id)?.providerState).toEqual({
-        previousProviderSessionIds: [
-          'deferred-previous-session',
-          'deferred-provider-session',
-        ],
-      });
-      expect(deferred?.resumeAtMessageId).toBe('deferred-resume-message');
-      expect(saveMetadataSpy.mock.calls.map(([metadata]) => metadata.id).sort()).toEqual([
-        deferredMetadata.id,
-        live.id,
-      ].sort());
-
-      invalidateSpy.mockRestore();
-      saveMetadataSpy.mockRestore();
-      scanSpy.mockRestore();
-      loadSourceSpy.mockRestore();
-      unregister();
-    });
-
     it('updates runtime env vars when changed', async () => {
       await plugin.onload();
 
@@ -2190,24 +1964,24 @@ describe('ClaudianPlugin', () => {
       expect(plugin.providerHost.getEnvironmentVariablesForScope('shared')).toBe(currentEnv);
     });
 
-    it('invalidates sessions when env hash changes', async () => {
+    it('keeps session bindings when an environment change moves the native store', async () => {
       await plugin.onload();
 
       const conv = await chatHostOf(plugin).createConversation({ sessionId: 'session-123' });
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata');
-      saveMetadataSpy.mockClear();
+      await chatHostOf(plugin).updateConversation(conv.id, { providerState: { providerSessionId: 'session-123' } });
 
-      await plugin.providerHost.applyEnvironmentVariables('provider:claude', 'ANTHROPIC_MODEL=claude-sonnet-4-5');
+      await plugin.providerHost.applyEnvironmentVariables('provider:claude', 'CLAUDE_CONFIG_DIR=/moved/claude-home');
 
       const updated = await chatHostOf(plugin).getConversationById(conv.id);
-      expect(updated?.sessionId).toBeNull();
-      expect(saveMetadataSpy).toHaveBeenCalled();
+      expect(updated).toEqual(expect.objectContaining({
+        sessionId: 'session-123',
+        providerState: { providerSessionId: 'session-123' },
+      }));
     });
 
-    it('serializes overlapping environment invalidation writes', async () => {
+    it('serializes overlapping environment writes', async () => {
       await plugin.onload();
-      (plugin as any).sessionMetadata.loadedAll = true;
-      await chatHostOf(plugin).createConversation({ sessionId: 'overlapping-session' });
+      const settingsPath = '.claudian/claudian-settings.json';
       let finishFirstWrite!: () => void;
       const firstWriteRelease = new Promise<void>((resolve) => {
         finishFirstWrite = resolve;
@@ -2216,15 +1990,15 @@ describe('ClaudianPlugin', () => {
       const firstWriteStarted = new Promise<void>((resolve) => {
         markFirstWriteStarted = resolve;
       });
-      let blockedFirstWrite = false;
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata')
-        .mockImplementation(async () => {
-          if (!blockedFirstWrite) {
-            blockedFirstWrite = true;
-            markFirstWriteStarted();
-            await firstWriteRelease;
-          }
-        });
+      const settingsWrites: string[] = [];
+      mockApp.vault.adapter.write.mockImplementation(async (path: string, content: string) => {
+        if (path !== settingsPath) return;
+        settingsWrites.push(JSON.parse(content).providerConfigs.claude.environmentVariables);
+        if (settingsWrites.length === 1) {
+          markFirstWriteStarted();
+          await firstWriteRelease;
+        }
+      });
 
       const firstUpdate = plugin.providerHost.applyEnvironmentVariables(
         'provider:claude',
@@ -2239,58 +2013,33 @@ describe('ClaudianPlugin', () => {
         secondUpdateSettled = true;
       });
       await new Promise(resolve => setTimeout(resolve, 1));
-      const markerWhileFirstWritePending =
-        plugin.settings.pendingProviderSessionInvalidations.claude;
+      const writesWhileFirstWritePending = [...settingsWrites];
       const secondSettledWhileFirstWritePending = secondUpdateSettled;
 
       finishFirstWrite();
       await Promise.all([firstUpdate, secondUpdate]);
-      saveMetadataSpy.mockRestore();
 
-      expect(markerWhileFirstWritePending).toEqual(expect.any(Number));
+      expect(writesWhileFirstWritePending).toEqual(['ANTHROPIC_BASE_URL=https://first-overlap.example.com']);
       expect(secondSettledWhileFirstWritePending).toBe(false);
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude)
-        .toBeUndefined();
+      expect(settingsWrites).toEqual([
+        'ANTHROPIC_BASE_URL=https://first-overlap.example.com',
+        'ANTHROPIC_BASE_URL=https://second-overlap.example.com',
+      ]);
+      expect(plugin.providerHost.getEnvironmentVariablesForScope('provider:claude'))
+        .toBe('ANTHROPIC_BASE_URL=https://second-overlap.example.com');
     });
 
-    it('flushes already-invalidated sessions after an earlier environment write fails', async () => {
-      await plugin.onload();
-      (plugin as any).sessionMetadata.loadedAll = true;
-      await chatHostOf(plugin).createConversation({ sessionId: 'failed-overlap-session' });
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata')
-        .mockRejectedValueOnce(new Error('metadata write failed'));
-
-      await expect(plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://failed-write.example.com',
-      )).rejects.toThrow('metadata write failed');
-      await plugin.providerHost.applyEnvironmentVariables(
-        'provider:claude',
-        'ANTHROPIC_BASE_URL=https://retry-write.example.com',
-      );
-      const saveCallCount = saveMetadataSpy.mock.calls.length;
-      const retriedMetadata = saveMetadataSpy.mock.calls[1]?.[0];
-      saveMetadataSpy.mockRestore();
-
-      expect(saveCallCount).toBe(2);
-      expect(retriedMetadata).toEqual(expect.objectContaining({
-        sessionId: null,
-      }));
-      expect(plugin.settings.pendingProviderSessionInvalidations.claude)
-        .toBeUndefined();
-    });
-
-    it('invalidates provider executions through the lifecycle registry when env changes', async () => {
+    it('restarts provider executions through the lifecycle registry when env changes', async () => {
       await plugin.onload();
       const initialGeneration = plugin.executionLifecycleRegistry
         .getProviderGeneration('claude');
 
-      const mockView = {
-        getTabManager: jest.fn(),
-        invalidateProviderCommandCaches: jest.fn(),
-        refreshModelSelector: jest.fn(),
-      };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([mockView as any]);
+      const mockView = createUnopenedView({
+        getTabManager: vi.fn(),
+        invalidateProviderCommandCaches: vi.fn(),
+        refreshModelSelector: vi.fn(),
+      });
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(mockView)]);
 
       // Change env but not in a way that affects model
       await plugin.providerHost.applyEnvironmentVariables('shared', 'SOME_VAR=value');
@@ -2304,21 +2053,21 @@ describe('ClaudianPlugin', () => {
       await plugin.onload();
 
       const createView = () => {
-        const getTabManager = jest.fn();
+        const getTabManager = vi.fn();
         return {
           getTabManager,
           view: {
             getTabManager,
-            invalidateProviderCommandCaches: jest.fn(),
-            refreshModelSelector: jest.fn(),
+            invalidateProviderCommandCaches: vi.fn(),
+            refreshModelSelector: vi.fn(),
           },
         };
       };
       const first = createView();
       const second = createView();
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([
-        first.view as any,
-        second.view as any,
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([
+        createUnopenedView(first.view),
+        createUnopenedView(second.view),
       ]);
 
       await plugin.providerHost.applyEnvironmentVariables('shared', 'SOME_VAR=value');
@@ -2327,109 +2076,17 @@ describe('ClaudianPlugin', () => {
       expect(second.getTabManager).not.toHaveBeenCalled();
     });
 
-    it('invalidates Claude conversation metadata without inspecting tab execution state', async () => {
-      await plugin.onload();
-
-      const conversation = await chatHostOf(plugin).createConversation({
-        providerId: 'claude',
-        sessionId: 'session-123',
-      });
-      await chatHostOf(plugin).updateConversation(conversation.id, {
-        messages: [{
-          content: 'hi',
-          id: 'msg-1',
-          role: 'user',
-          timestamp: Date.now(),
-          userMessageId: 'msg-1',
-        }],
-      });
-
-      const mockView = {
-        getTabManager: jest.fn(),
-        invalidateProviderCommandCaches: jest.fn(),
-        refreshModelSelector: jest.fn(),
-      };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([mockView as any]);
-
-      await plugin.providerHost.applyEnvironmentVariables('provider:claude', 'ANTHROPIC_MODEL=claude-sonnet-4-5');
-
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)?.sessionId).toBeNull();
-      expect(mockView.getTabManager).not.toHaveBeenCalled();
-    });
-
-    it('reloads preserved sessions while resetting only invalidation-policy providers', async () => {
-      await plugin.onload();
-
-      const reloadConversation = await chatHostOf(plugin).createConversation({
-        providerId: 'claude',
-        sessionId: 'preserved-session',
-      });
-      await chatHostOf(plugin).updateConversation(reloadConversation.id, {
-        providerState: { providerSessionId: 'preserved-provider-session' },
-      });
-      const invalidatedConversation = await chatHostOf(plugin).createConversation({
-        providerId: 'codex',
-        sessionId: 'invalidated-session',
-      });
-      await chatHostOf(plugin).updateConversation(invalidatedConversation.id, {
-        providerState: { threadId: 'invalidated-thread' },
-      });
-
-      const claudeReconciler = ProviderRegistry.getSettingsReconciler('claude');
-      const reconcileSpy = jest.spyOn(claudeReconciler, 'reconcileModelWithEnvironment')
-        .mockReturnValue({ changed: true, invalidatedConversations: [] });
-      claudeReconciler.environmentSessionPolicy = 'reload';
-      const stagePendingSpy = jest.spyOn(runtimeSettingsOf(plugin), 'stagePendingSessionInvalidations');
-      const getTabManager = jest.fn();
-      const mockView = {
-        getTabManager,
-        invalidateProviderCommandCaches: jest.fn(),
-        refreshModelSelector: jest.fn(),
-      };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([mockView as any]);
-
-      try {
-        await plugin.providerHost.applyEnvironmentVariables(
-          'shared',
-          [
-            'ANTHROPIC_BASE_URL=https://reload.example.com',
-            'OPENAI_BASE_URL=https://invalidate.example.com',
-          ].join('\n'),
-        );
-      } finally {
-        delete claudeReconciler.environmentSessionPolicy;
-        reconcileSpy.mockRestore();
-      }
-
-      const preserved = await chatHostOf(plugin).getConversationById(reloadConversation.id);
-      const invalidated = await chatHostOf(plugin).getConversationById(invalidatedConversation.id);
-      expect(stagePendingSpy).toHaveBeenCalledWith(
-        expect.anything(),
-        ['codex'],
-      );
-      expect(stagePendingSpy).toHaveBeenCalledTimes(1);
-      expect(preserved).toEqual(expect.objectContaining({
-        sessionId: 'preserved-session',
-        providerState: { providerSessionId: 'preserved-provider-session' },
-      }));
-      expect(invalidated).toEqual(expect.objectContaining({
-        sessionId: null,
-        providerState: undefined,
-      }));
-      expect(getTabManager).not.toHaveBeenCalled();
-    });
-
     it('does not touch an initialized blank Grok tab during an environment transition', async () => {
       await plugin.onload();
       const initialGeneration = plugin.executionLifecycleRegistry
         .getProviderGeneration('grok');
 
-      const mockView = {
-        getTabManager: jest.fn(),
-        invalidateProviderCommandCaches: jest.fn(),
-        refreshModelSelector: jest.fn(),
-      };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([mockView as any]);
+      const mockView = createUnopenedView({
+        getTabManager: vi.fn(),
+        invalidateProviderCommandCaches: vi.fn(),
+        refreshModelSelector: vi.fn(),
+      });
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(mockView)]);
 
       await plugin.providerHost.applyEnvironmentVariables(
         'provider:grok',
@@ -2446,12 +2103,12 @@ describe('ClaudianPlugin', () => {
       const conversation = await chatHostOf(plugin).createConversation({ providerId: 'grok' });
       const initialGeneration = plugin.executionLifecycleRegistry
         .getProviderGeneration('grok');
-      const mockView = {
-        getTabManager: jest.fn(),
-        invalidateProviderCommandCaches: jest.fn(),
-        refreshModelSelector: jest.fn(),
-      };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([mockView as any]);
+      const mockView = createUnopenedView({
+        getTabManager: vi.fn(),
+        invalidateProviderCommandCaches: vi.fn(),
+        refreshModelSelector: vi.fn(),
+      });
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(mockView)]);
 
       await plugin.providerHost.applyEnvironmentVariables(
         'provider:grok',
@@ -2461,12 +2118,12 @@ describe('ClaudianPlugin', () => {
       expect(plugin.executionLifecycleRegistry.getProviderGeneration('grok'))
         .toBe(initialGeneration + 1);
       expect(mockView.getTabManager).not.toHaveBeenCalled();
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)?.sessionId).toBeNull();
+      expect(chatHostOf(plugin).getConversationMetadata(conversation.id)?.sessionId).toBeNull();
     });
   });
 
   describe('applyProviderRuntimeSettings', () => {
-    it('persists a CLI fingerprint and restart-safe session invalidation atomically', async () => {
+    it('persists the runtime fingerprint with runtime settings and keeps bindings across restart', async () => {
       const settingsPath = '.claudian/claudian-settings.json';
       const deferredMetadata = {
         id: 'runtime-settings-restart-session',
@@ -2492,11 +2149,11 @@ describe('ClaudianPlugin', () => {
       });
 
       await plugin.onload();
-      (plugin as any).sessionMetadata.loadedAll = false;
       const hostnameKey = getHostnameKey();
       await plugin.providerHost.applyProviderRuntimeSettings(['codex'], (settings) => {
         updateCodexProviderSettings(settings, {
           cliPathsByHost: { [hostnameKey]: '/custom/codex' },
+          environmentVariables: 'OPENAI_BASE_URL=https://restart.example.test',
         });
       });
 
@@ -2506,17 +2163,15 @@ describe('ClaudianPlugin', () => {
         [hostnameKey]: '/custom/codex',
       });
       expect(isVersionedRuntimeInputFingerprint(fingerprint)).toBe(true);
-      expect(firstRunSettings.pendingProviderSessionInvalidations?.codex)
-        .toEqual(expect.any(Number));
 
       plugin.onunload();
       const restartedPlugin = createPlugin();
-      (restartedPlugin.loadData as jest.Mock).mockResolvedValue({});
-      const saveMetadataSpy = jest.spyOn(
+      (restartedPlugin.loadData as Mock).mockResolvedValue({});
+      const saveMetadataSpy = vi.spyOn(
         ConversationPersistenceStore.prototype,
         'saveMetadata',
       );
-      const listSpy = jest.spyOn(SessionStorage.prototype, 'scan')
+      const listSpy = vi.spyOn(SessionStorage.prototype, 'scan')
         .mockImplementation(async (options) => {
           options?.onBatch?.(deviceMetadataRecords(deferredMetadata));
           return {
@@ -2528,16 +2183,11 @@ describe('ClaudianPlugin', () => {
       const loadSourceSpy = mockMetadataSources(deferredMetadata);
 
       await restartedPlugin.onload();
-      await (restartedPlugin as any).sessionMetadata.loadRemaining();
+      await restartedPlugin['sessionMetadata']['loadRemaining']();
 
-      const restartedConversation = chatHostOf(restartedPlugin).getCachedConversation(deferredMetadata.id);
-      const persistedMetadata = JSON.parse(
-        files.get(
-          `${getDeviceSessionsPath(getHostnameKey())}/runtime-settings-restart-session.meta.json`,
-        ) ?? '{}',
-      );
+      const restartedConversation = chatHostOf(restartedPlugin).getConversationMetadata(deferredMetadata.id);
       const restartedSettings = JSON.parse(files.get(settingsPath) ?? '{}');
-      const invalidationWrites = saveMetadataSpy.mock.calls.filter(
+      const deferredWrites = saveMetadataSpy.mock.calls.filter(
         ([metadata]) => metadata.id === deferredMetadata.id,
       );
       listSpy.mockRestore();
@@ -2545,19 +2195,14 @@ describe('ClaudianPlugin', () => {
       saveMetadataSpy.mockRestore();
 
       expect(restartedConversation).toEqual(expect.objectContaining({
-        sessionId: null,
-        providerState: undefined,
+        sessionId: 'codex-thread-id',
+        providerState: { threadId: 'codex-thread-id' },
       }));
-      expect(persistedMetadata).toEqual(expect.objectContaining({
-        sessionId: null,
-      }));
-      expect(persistedMetadata).not.toHaveProperty('providerState');
       expect(restartedSettings.providerConfigs.codex.environmentHash).toBe(fingerprint);
-      expect(restartedSettings.pendingProviderSessionInvalidations?.codex).toBeUndefined();
-      expect(invalidationWrites).toHaveLength(1);
+      expect(deferredWrites).toEqual([]);
     });
 
-    it('advances the Grok fingerprint while preserving reload-policy sessions', async () => {
+    it('advances the Grok fingerprint while keeping session bindings', async () => {
       await plugin.onload();
       const conversation = await chatHostOf(plugin).createConversation({
         providerId: 'grok',
@@ -2576,28 +2221,16 @@ describe('ClaudianPlugin', () => {
       });
 
       const grokSettings = getGrokProviderSettings(plugin.settings);
-      expect(grokSettings.environmentHash).toBe(computeGrokEnvironmentHash(plugin.settings));
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)).toEqual(expect.objectContaining({
+      expect(grokSettings.environmentHash).toBe(grokEnvironmentHash(plugin.settings));
+      expect(chatHostOf(plugin).getConversationMetadata(conversation.id)).toEqual(expect.objectContaining({
         sessionId: 'grok-session-id',
         providerState: { sessionDirectory: '/tmp/grok/session-id' },
       }));
-      expect(ProviderSettingsCoordinator.reconcileProviders(
-        plugin.settings,
-        [conversation],
-        ['grok'],
-      ).changed).toBe(false);
+      expect(ProviderSettingsCoordinator.reconcileProviders(plugin.settings, ['grok']).changed).toBe(false);
     });
 
-    it('finishes durable invalidation when a post-commit apply hook fails', async () => {
+    it('commits runtime settings before surfacing a failed post-commit apply hook', async () => {
       await plugin.onload();
-      (plugin as any).sessionMetadata.loadedAll = true;
-      const conversation = await chatHostOf(plugin).createConversation({
-        providerId: 'codex',
-        sessionId: 'post-commit-thread',
-      });
-      await chatHostOf(plugin).updateConversation(conversation.id, {
-        providerState: { threadId: 'post-commit-thread' },
-      });
       const hostnameKey = getHostnameKey();
 
       await expect(plugin.providerHost.applyProviderRuntimeSettings(
@@ -2605,6 +2238,7 @@ describe('ClaudianPlugin', () => {
         (settings) => {
           updateCodexProviderSettings(settings, {
             cliPathsByHost: { [hostnameKey]: '/custom/post-commit-codex' },
+            environmentVariables: 'OPENAI_BASE_URL=https://post-commit.example.test',
           });
         },
         () => {
@@ -2619,11 +2253,6 @@ describe('ClaudianPlugin', () => {
       expect(isVersionedRuntimeInputFingerprint(
         codexSettings.environmentHash,
       )).toBe(true);
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)).toEqual(expect.objectContaining({
-        sessionId: null,
-        providerState: undefined,
-      }));
-      expect(plugin.settings.pendingProviderSessionInvalidations.codex).toBeUndefined();
     });
   });
 
@@ -2638,28 +2267,46 @@ describe('ClaudianPlugin', () => {
         'Open Claudian',
         expect.any(Function),
       );
-      const ribbonCallback = (plugin.addRibbonIcon as jest.Mock).mock.calls[0][2];
+      const ribbonCallback = (plugin.addRibbonIcon as Mock).mock.calls[0][2];
       await ribbonCallback();
 
       expect(mockApp.workspace.revealLeaf).toHaveBeenCalledWith(mockLeaf);
     });
   });
 
-  describe('command callback', () => {
-    it('reveals existing view when command is executed', async () => {
+  describe('toggle chat view command', () => {
+    async function runToggle() {
+      const command = getRegisteredCommand('open-view');
+      expect(command.name).toBe('Toggle chat view');
+      await command.callback();
+    }
+
+    it('reveals and focuses a chat in the main area instead of closing it', async () => {
       await plugin.onload();
-      const mockLeaf = { id: 'existing' };
-      mockApp.workspace.getLeavesOfType.mockReturnValue([mockLeaf]);
+      const rootSplit = {};
+      Object.assign(mockApp.workspace, { leftSplit: { collapsed: false }, rightSplit: { collapsed: false }, rootSplit });
+      const leaf = {
+        getRoot: () => rootSplit,
+        view: { getTabManager: vi.fn(), focusActiveInput: vi.fn(), containerEl: { isShown: () => true } },
+      };
+      mockApp.workspace.getLeavesOfType.mockReturnValue([leaf]);
 
-      expect(plugin.addCommand).toHaveBeenCalledWith({
-        id: 'open-view',
-        name: 'Open chat view',
-        callback: expect.any(Function),
-      });
-      const commandConfig = getRegisteredCommand('open-view');
-      await commandConfig.callback();
+      await runToggle();
 
-      expect(mockApp.workspace.revealLeaf).toHaveBeenCalledWith(mockLeaf);
+      expect(mockApp.workspace.revealLeaf).toHaveBeenCalledWith(leaf);
+      expect(leaf.view.focusActiveInput).toHaveBeenCalledTimes(1);
+      expect(mockApp.workspace.detachLeavesOfType).not.toHaveBeenCalled();
+    });
+
+    it('opens a chat when none exists', async () => {
+      await plugin.onload();
+      const rightLeaf = { setViewState: vi.fn().mockResolvedValue(undefined) };
+      mockApp.workspace.getRightLeaf.mockReturnValue(rightLeaf);
+
+      await runToggle();
+
+      expect(rightLeaf.setViewState).toHaveBeenCalledWith({ type: VIEW_TYPE_CLAUDIAN, active: true });
+      expect(mockApp.workspace.revealLeaf).toHaveBeenCalledWith(rightLeaf);
     });
   });
 
@@ -2680,12 +2327,12 @@ describe('ClaudianPlugin', () => {
         const manager = {
           getActiveTab: () => ({ state: { isStreaming: false } }),
           getActiveTabId: () => id,
-          closeTab: jest.fn().mockResolvedValue(undefined),
-          createNewConversation: jest.fn().mockResolvedValue(undefined),
+          createNewConversation: vi.fn().mockResolvedValue(undefined),
         };
         return {
           getTabManager: () => manager,
-          isDualPaneMode: () => false,
+          getCompactTabManager: () => manager,
+          closeActiveTab: vi.fn(),
           prepareForPluginUnload: async () => undefined,
           manager,
         };
@@ -2696,43 +2343,40 @@ describe('ClaudianPlugin', () => {
       mockApp.workspace.getActiveViewOfType.mockReturnValue(focused.view);
       expect(getRegisteredCommand('close-current-tab').checkCallback(false)).toBe(true);
       expect(getRegisteredCommand('new-session').checkCallback(false)).toBe(true);
-      expect(focused.view.manager.closeTab).toHaveBeenCalledWith('focused-tab');
+      expect(focused.view.closeActiveTab).toHaveBeenCalledTimes(1);
       expect(focused.view.manager.createNewConversation).toHaveBeenCalledTimes(1);
-      expect(first.view.manager.closeTab).not.toHaveBeenCalled();
+      expect(first.view.closeActiveTab).not.toHaveBeenCalled();
       expect(first.view.manager.createNewConversation).not.toHaveBeenCalled();
       mockApp.workspace.getActiveViewOfType.mockReturnValue(null);
       expect(chatHostOf(plugin).getView()).toBe(first.view);
     });
 
-    it('delegates New to the active dual-pane navigation policy', async () => {
+    it('delegates New to the focused view layout', async () => {
       await plugin.onload();
 
-      const handleNewConversationCommand = jest.fn().mockResolvedValue(true);
-      const createNewTab = jest.fn().mockResolvedValue(undefined);
-      jest.spyOn(viewsOf(plugin), 'getView').mockReturnValue({
-        createNewTab,
-        getTabManager: jest.fn().mockReturnValue({}),
-        handleNewConversationCommand,
-      } as any);
+      const startNewConversation = vi.fn().mockResolvedValue(undefined);
+      vi.spyOn(viewsOf(plugin), 'getView').mockReturnValue(createUnopenedView({
+        getTabManager: vi.fn().mockReturnValue({}),
+        startNewConversation,
+      }));
 
       const command = getRegisteredCommand('new-tab');
       expect(command.name).toBe('New');
       expect(command.checkCallback(false)).toBe(true);
       await new Promise<void>((resolve) => setImmediate(resolve));
 
-      expect(handleNewConversationCommand).toHaveBeenCalledTimes(1);
-      expect(createNewTab).not.toHaveBeenCalled();
+      expect(startNewConversation).toHaveBeenCalledTimes(1);
     });
 
     it('keeps replace and close tab commands out of dual mode', async () => {
       await plugin.onload();
 
-      jest.spyOn(viewsOf(plugin), 'getView').mockReturnValue({
-        isDualPaneMode: () => true,
-        getTabManager: jest.fn().mockReturnValue({
-          getActiveTab: jest.fn().mockReturnValue({ state: { isStreaming: false } }),
+      vi.spyOn(viewsOf(plugin), 'getView').mockReturnValue(createUnopenedView({
+        getCompactTabManager: () => null,
+        getTabManager: vi.fn().mockReturnValue({
+          getActiveTab: vi.fn().mockReturnValue({ state: { isStreaming: false } }),
         }),
-      } as any);
+      }));
 
       const replaceCommand = getRegisteredCommand('new-session');
       const closeCommand = getRegisteredCommand('close-current-tab');
@@ -2741,22 +2385,45 @@ describe('ClaudianPlugin', () => {
       expect(closeCommand.checkCallback(true)).toBe(false);
     });
 
+    it('offers tab renaming only while the compact tab bar is visible', async () => {
+      await plugin.onload();
+
+      const renameActiveTab = vi.fn().mockReturnValue(true);
+      const view = {
+        isTabBarVisible: vi.fn().mockReturnValue(true),
+        renameActiveTab,
+        getTabManager: vi.fn().mockReturnValue({}),
+      };
+      vi.spyOn(viewsOf(plugin), 'getView').mockReturnValue(createUnopenedView(view));
+      const command = getRegisteredCommand('rename-current-tab');
+
+      expect(command.name).toBe('Rename current tab');
+      expect(command.checkCallback(true)).toBe(true);
+      expect(renameActiveTab).not.toHaveBeenCalled();
+      expect(command.checkCallback(false)).toBe(true);
+      expect(renameActiveTab).toHaveBeenCalledTimes(1);
+
+      view.isTabBarVisible.mockReturnValue(false);
+      expect(command.checkCallback(true)).toBe(false);
+      expect(renameActiveTab).toHaveBeenCalledTimes(1);
+    });
+
     it('opens the view without creating a duplicate tab when no tab layout is persisted', async () => {
       await plugin.onload();
 
-      const createNewTab = jest.fn().mockResolvedValue(undefined);
-      const focusActiveInput = jest.fn();
-      const mockView = {
+      const createNewTab = vi.fn().mockResolvedValue(undefined);
+      const focusActiveInput = vi.fn();
+      const mockView = createUnopenedView({
         createNewTab,
         focusActiveInput,
-      };
+      });
 
       let viewOpened = false;
-      jest.spyOn(viewsOf(plugin), 'activateView').mockImplementation(async () => {
+      vi.spyOn(viewsOf(plugin), 'activateView').mockImplementation(async () => {
         viewOpened = true;
       });
-      jest.spyOn(viewsOf(plugin), 'getView').mockImplementation(() => (
-        viewOpened ? mockView as any : null
+      vi.spyOn(viewsOf(plugin), 'getView').mockImplementation(() => (
+        viewOpened ? mockView : null
       ));
 
       const command = getRegisteredCommand('new-tab');
@@ -2772,7 +2439,7 @@ describe('ClaudianPlugin', () => {
     });
 
     it('starts from the fresh runtime tab after reopening a persisted layout', async () => {
-      (plugin.loadData as jest.Mock).mockResolvedValue({
+      (plugin.loadData as Mock).mockResolvedValue({
         tabManagerState: {
           openTabs: [
             { tabId: 'tab-1', conversationId: null },
@@ -2783,19 +2450,19 @@ describe('ClaudianPlugin', () => {
 
       await plugin.onload();
 
-      const createNewTab = jest.fn().mockResolvedValue(undefined);
-      const focusActiveInput = jest.fn();
-      const mockView = {
+      const createNewTab = vi.fn().mockResolvedValue(undefined);
+      const focusActiveInput = vi.fn();
+      const mockView = createUnopenedView({
         createNewTab,
         focusActiveInput,
-      };
+      });
 
       let viewOpened = false;
-      jest.spyOn(viewsOf(plugin), 'activateView').mockImplementation(async () => {
+      vi.spyOn(viewsOf(plugin), 'activateView').mockImplementation(async () => {
         viewOpened = true;
       });
-      jest.spyOn(viewsOf(plugin), 'getView').mockImplementation(() => (
-        viewOpened ? mockView as any : null
+      vi.spyOn(viewsOf(plugin), 'getView').mockImplementation(() => (
+        viewOpened ? mockView : null
       ));
 
       const command = getRegisteredCommand('new-tab');
@@ -2813,13 +2480,13 @@ describe('ClaudianPlugin', () => {
     it('stays available regardless of the former tab limit', async () => {
       await plugin.onload();
 
-      const mockView = {
-        getTabManager: jest.fn().mockReturnValue({
-          canCreateTab: jest.fn().mockReturnValue(false),
+      const mockView = createUnopenedView({
+        getTabManager: vi.fn().mockReturnValue({
+          canCreateTab: vi.fn().mockReturnValue(false),
         }),
-      };
+      });
 
-      jest.spyOn(viewsOf(plugin), 'getView').mockReturnValue(mockView as any);
+      vi.spyOn(viewsOf(plugin), 'getView').mockReturnValue(createUnopenedView(mockView));
 
       const command = getRegisteredCommand('new-tab');
 
@@ -2840,7 +2507,7 @@ describe('ClaudianPlugin', () => {
     });
 
     it('ignores the persisted runtime layout when checking new-tab availability', async () => {
-      (plugin.loadData as jest.Mock).mockResolvedValue({
+      (plugin.loadData as Mock).mockResolvedValue({
         tabManagerState: {
           openTabs: [
             { tabId: 'tab-1', conversationId: null },
@@ -2853,7 +2520,7 @@ describe('ClaudianPlugin', () => {
 
       await plugin.onload();
 
-      jest.spyOn(viewsOf(plugin), 'getView').mockReturnValue(null);
+      vi.spyOn(viewsOf(plugin), 'getView').mockReturnValue(null);
 
       const command = getRegisteredCommand('new-tab');
 
@@ -2912,7 +2579,7 @@ describe('ClaudianPlugin', () => {
         percentage: 1,
       };
       repositoryOf(plugin).replaceAll([conv]);
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata');
+      const saveMetadataSpy = vi.spyOn(getConversationPersistence(plugin), 'saveMetadata');
       saveMetadataSpy.mockClear();
 
       const fetched = await chatHostOf(plugin).getConversationById(conv.id);
@@ -2929,7 +2596,7 @@ describe('ClaudianPlugin', () => {
       const conv = await chatHostOf(plugin).createConversation();
       delete (conv as { selectedModel?: string }).selectedModel;
       repositoryOf(plugin).replaceAll([conv]);
-      const saveMetadataSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata');
+      const saveMetadataSpy = vi.spyOn(getConversationPersistence(plugin), 'saveMetadata');
       saveMetadataSpy.mockClear();
 
       const fetched = await chatHostOf(plugin).getConversationById(conv.id);
@@ -2968,7 +2635,7 @@ describe('ClaudianPlugin', () => {
       const conversation = await chatHostOf(plugin).createConversation({
         sessionId: 'session-removed-after-startup',
       });
-      const availabilitySpy = jest.mocked(sdkSession.locateSDKSession)
+      const availabilitySpy = vi.mocked(sdkSession.locateSDKSession)
         .mockResolvedValue({ availability: 'missing' });
 
       const result = await chatHostOf(plugin).switchConversation(conversation.id);
@@ -2986,12 +2653,12 @@ describe('ClaudianPlugin', () => {
       const conversation = await chatHostOf(plugin).createConversation({
         sessionId: 'session-from-previous-vault-path',
       });
-      const availabilitySpy = jest.mocked(sdkSession.locateSDKSession)
+      const availabilitySpy = vi.mocked(sdkSession.locateSDKSession)
         .mockResolvedValue({
           availability: 'relocated',
           sessionPath: '/old-project/session-from-previous-vault-path.jsonl',
         });
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages')
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages')
         .mockResolvedValue({ messages: [], skippedLines: 0 });
 
       const result = await chatHostOf(plugin).switchConversation(conversation.id);
@@ -3014,14 +2681,14 @@ describe('ClaudianPlugin', () => {
       const conversation = await chatHostOf(plugin).createConversation({
         sessionId: 'session-relocation-save-failure',
       });
-      const availabilitySpy = jest.mocked(sdkSession.locateSDKSession)
+      const availabilitySpy = vi.mocked(sdkSession.locateSDKSession)
         .mockResolvedValue({
           availability: 'relocated',
           sessionPath: '/old-project/session-relocation-save-failure.jsonl',
         });
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages')
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages')
         .mockResolvedValue({ messages: [], skippedLines: 0 });
-      const saveSpy = jest.spyOn(getConversationPersistence(plugin), 'saveMetadata')
+      const saveSpy = vi.spyOn(getConversationPersistence(plugin), 'saveMetadata')
         .mockRejectedValueOnce(new Error('Write failed'));
 
       const result = await chatHostOf(plugin).switchConversation(conversation.id);
@@ -3074,9 +2741,9 @@ describe('ClaudianPlugin', () => {
     it('resets each view through its tab owner when deleting a conversation', async () => {
       await plugin.onload();
       const conv = await chatHostOf(plugin).createConversation();
-      const resetConversationTabs = jest.fn().mockResolvedValue(undefined);
+      const resetConversationTabs = vi.fn().mockResolvedValue(undefined);
       mockApp.workspace.getLeavesOfType.mockReturnValue([{
-        view: { notifyConversationListChanged: jest.fn(), getTabManager: () => ({ resetConversationTabs }) },
+        view: { notifyConversationListChanged: vi.fn(), getTabManager: () => ({ resetConversationTabs }) },
       }]);
       await chatHostOf(plugin).deleteConversation(conv.id);
       expect(resetConversationTabs).toHaveBeenCalledWith(conv.id);
@@ -3085,10 +2752,10 @@ describe('ClaudianPlugin', () => {
     it('attempts every view and retries failed deletion associations', async () => {
       await plugin.onload();
       const conv = await chatHostOf(plugin).createConversation();
-      const first = jest.fn().mockRejectedValueOnce(new Error('first tab failed')).mockResolvedValue(undefined);
-      const second = jest.fn().mockResolvedValue(undefined);
+      const first = vi.fn().mockRejectedValueOnce(new Error('first tab failed')).mockResolvedValue(undefined);
+      const second = vi.fn().mockResolvedValue(undefined);
       mockApp.workspace.getLeavesOfType.mockReturnValue([first, second].map(resetConversationTabs => ({
-        view: { notifyConversationListChanged: jest.fn(), getTabManager: () => ({ resetConversationTabs }) },
+        view: { notifyConversationListChanged: vi.fn(), getTabManager: () => ({ resetConversationTabs }) },
       })));
       await expect(chatHostOf(plugin).deleteConversation(conv.id)).rejects.toThrow('first tab failed');
       expect(first).toHaveBeenCalledTimes(1);
@@ -3098,73 +2765,31 @@ describe('ClaudianPlugin', () => {
       expect(first).toHaveBeenCalledTimes(2);
       expect(second).toHaveBeenCalledTimes(2);
     });
-  });
 
-  describe('handleMissingProviderSession', () => {
-    it('preserves the record when the provider cannot verify a safe disposition', async () => {
+    it('deletes an idle session whose detached model is being evicted', async () => {
       await plugin.onload();
-      const conv = await chatHostOf(plugin).createConversation({
-        providerId: 'codex',
-        sessionId: 'unverified-provider-session',
+      const conv = await chatHostOf(plugin).createConversation();
+      const pool = chatHostOf(plugin).sessionRuntimes;
+      const { attachment } = pool.acquire({ conversationId: conv.id, providerId: conv.providerId, draftModel: null }, { reveal: () => undefined });
+      const runtime = attachment.runtime;
+      await runtime.ensureModel();
+      const resetConversationTabs = vi.fn(async () => {
+        // The tab owner detaches the session, then yields while tearing down its presentation.
+        pool.release(attachment);
+        for (let tick = 0; tick < 5; tick++) await new Promise(resolve => setTimeout(resolve, 0));
       });
+      mockApp.workspace.getLeavesOfType.mockReturnValue([{
+        view: { notifyConversationListChanged: vi.fn(), getTabManager: () => ({ resetConversationTabs }) },
+      }]);
 
-      await expect(chatHostOf(plugin).handleMissingProviderSession(
-        conv.id,
-        'different-reported-session',
-      )).resolves.toBe('preserved');
-      expect(chatHostOf(plugin).getConversationSync(conv.id)).toEqual(conv);
-    });
+      const settled = vi.fn();
+      void chatHostOf(plugin).deleteConversation(conv.id).then(settled, settled);
+      await waitForCondition(() => settled.mock.calls.length > 0);
 
-    it('removes the record when every provider transcript segment is missing', async () => {
-      await plugin.onload();
-      const conv = await chatHostOf(plugin).createConversation({ sessionId: 'missing-current' });
-      jest.mocked(sdkSession.locateSDKSessions).mockResolvedValue(new Map([
-        ['missing-current', { availability: 'missing' }],
-      ]));
-
-      await expect(chatHostOf(plugin).handleMissingProviderSession(
-        conv.id,
-        'missing-current',
-      )).resolves.toBe('deleted');
+      expect(settled).toHaveBeenCalledWith(undefined);
+      expect(pool.get(conv.id)).toBeNull();
+      expect(runtime.isDisposed).toBe(true);
       expect(chatHostOf(plugin).getConversationList().find(item => item.id === conv.id)).toBeUndefined();
-    });
-
-    it('preserves the record and clears resume state when older history is inaccessible', async () => {
-      await plugin.onload();
-      const conv = await chatHostOf(plugin).createConversation({ sessionId: 'missing-current' });
-      await chatHostOf(plugin).updateConversation(conv.id, {
-        providerState: {
-          providerSessionId: 'missing-current',
-          previousProviderSessionIds: ['temporarily-inaccessible'],
-        },
-      });
-      jest.mocked(sdkSession.locateSDKSessions).mockResolvedValue(new Map([
-        ['temporarily-inaccessible', { availability: 'unknown' }],
-        ['missing-current', { availability: 'missing' }],
-      ]));
-
-      await expect(chatHostOf(plugin).handleMissingProviderSession(
-        conv.id,
-        'missing-current',
-      )).resolves.toBe('reset');
-
-      const preserved = chatHostOf(plugin).getConversationSync(conv.id);
-      expect(preserved?.sessionId).toBeNull();
-      expect(preserved?.providerState).toEqual({
-        previousProviderSessionIds: ['temporarily-inaccessible'],
-      });
-    });
-
-    it('preserves metadata when the missing-session disposition cannot be read', async () => {
-      await plugin.onload();
-      const conv = await chatHostOf(plugin).createConversation({ sessionId: 'missing-current' });
-      jest.mocked(sdkSession.locateSDKSessions).mockRejectedValueOnce(new Error('EACCES'));
-
-      await expect(chatHostOf(plugin).handleMissingProviderSession(
-        conv.id,
-        'missing-current',
-      )).resolves.toBe('preserved');
-      expect(chatHostOf(plugin).getConversationSync(conv.id)?.sessionId).toBe('missing-current');
     });
   });
 
@@ -3197,16 +2822,16 @@ describe('ClaudianPlugin', () => {
     it('notifies every open view after conversation list mutations', async () => {
       await plugin.onload();
       const firstView = {
-        getTabManager: jest.fn().mockReturnValue(null),
-        notifyConversationListChanged: jest.fn(),
+        getTabManager: vi.fn().mockReturnValue(null),
+        notifyConversationListChanged: vi.fn(),
       };
       const secondView = {
-        getTabManager: jest.fn().mockReturnValue(null),
-        notifyConversationListChanged: jest.fn(),
+        getTabManager: vi.fn().mockReturnValue(null),
+        notifyConversationListChanged: vi.fn(),
       };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([
-        firstView as any,
-        secondView as any,
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([
+        createUnopenedView(firstView),
+        createUnopenedView(secondView),
       ]);
 
       const conversation = await chatHostOf(plugin).createConversation();
@@ -3227,37 +2852,38 @@ describe('ClaudianPlugin', () => {
     it('keeps a committed Conversation when an open view projection fails', async () => {
       await plugin.onload();
       const healthyView = {
-        getTabManager: jest.fn().mockReturnValue(null),
-        notifyConversationListChanged: jest.fn(),
+        getTabManager: vi.fn().mockReturnValue(null),
+        notifyConversationListChanged: vi.fn(),
       };
       const failingView = {
-        getTabManager: jest.fn().mockReturnValue(null),
-        notifyConversationListChanged: jest.fn(() => {
+        getTabManager: vi.fn().mockReturnValue(null),
+        notifyConversationListChanged: vi.fn(() => {
           throw new Error('detached view');
         }),
       };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([
-        failingView as any,
-        healthyView as any,
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([
+        createUnopenedView(failingView),
+        createUnopenedView(healthyView),
       ]);
 
       const conversation = await chatHostOf(plugin).createConversation({
         linkedContentPath: 'Projects/Plan.md',
       });
 
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)).toEqual(conversation);
+      const { messages: _messages, ...metadata } = conversation;
+      expect(chatHostOf(plugin).getConversationMetadata(conversation.id)).toEqual(metadata);
       expect(healthyView.notifyConversationListChanged).toHaveBeenCalledTimes(1);
     });
   });
 
   describe('setConversationArchived', () => {
-    const archivedFlags = (mock: jest.Mock) => mock.mock.calls.map(
+    const archivedFlags = (mock: Mock) => mock.mock.calls.map(
       ([changes]) => changes.map((change: { isArchived: boolean }) => change.isArchived),
     );
 
     it('mirrors archive and restore onto the native Codex thread', async () => {
       await plugin.onload();
-      const setSessionsArchived = jest.fn().mockResolvedValue(undefined);
+      const setSessionsArchived = vi.fn().mockResolvedValue(undefined);
       ProviderWorkspaceRegistry.setServices('codex', { sessionArchive: { setSessionsArchived } });
       const conversation = await chatHostOf(plugin).createConversation({ providerId: 'codex', sessionId: 'thread-1' });
 
@@ -3273,7 +2899,7 @@ describe('ClaudianPlugin', () => {
 
     it('mirrors bulk archive and restore in one native batch', async () => {
       await plugin.onload();
-      const setSessionsArchived = jest.fn().mockResolvedValue(undefined);
+      const setSessionsArchived = vi.fn().mockResolvedValue(undefined);
       ProviderWorkspaceRegistry.setServices('codex', { sessionArchive: { setSessionsArchived } });
       const first = await chatHostOf(plugin).createConversation({ providerId: 'codex', sessionId: 'thread-1' });
       const second = await chatHostOf(plugin).createConversation({ providerId: 'codex', sessionId: 'thread-2' });
@@ -3287,7 +2913,7 @@ describe('ClaudianPlugin', () => {
     it('applies native archive operations in local commit order', async () => {
       await plugin.onload();
       let releaseArchive!: () => void;
-      const setSessionsArchived = jest.fn()
+      const setSessionsArchived = vi.fn()
         .mockImplementationOnce(() => new Promise<void>((resolve) => { releaseArchive = resolve; }))
         .mockResolvedValue(undefined);
       ProviderWorkspaceRegistry.setServices('codex', { sessionArchive: { setSessionsArchived } });
@@ -3296,7 +2922,7 @@ describe('ClaudianPlugin', () => {
       const archive = chatHostOf(plugin).conversationLifecycle.setArchived(conversation.id, true);
       await waitForCondition(() => setSessionsArchived.mock.calls.length === 1);
       const restore = chatHostOf(plugin).conversationLifecycle.setArchived(conversation.id, false);
-      await waitForCondition(() => chatHostOf(plugin).getConversationSync(conversation.id)?.isArchived === false);
+      await waitForCondition(() => chatHostOf(plugin).getConversationMetadata(conversation.id)?.isArchived === false);
       await new Promise(resolve => setTimeout(resolve, 0));
 
       expect(setSessionsArchived).toHaveBeenCalledTimes(1);
@@ -3308,9 +2934,9 @@ describe('ClaudianPlugin', () => {
     it('finishes admitted native archive work before disposing provider services', async () => {
       await plugin.onload();
       let releaseArchive!: () => void;
-      const setSessionsArchived = jest.fn(() => new Promise<void>((resolve) => { releaseArchive = resolve; }));
+      const setSessionsArchived = vi.fn(() => new Promise<void>((resolve) => { releaseArchive = resolve; }));
       ProviderWorkspaceRegistry.setServices('codex', { sessionArchive: { setSessionsArchived } });
-      const disposeWorkspaces = jest.spyOn(ProviderWorkspaceRegistry, 'disposeInitialized');
+      const disposeWorkspaces = vi.spyOn(ProviderWorkspaceRegistry, 'disposeInitialized');
       const conversation = await chatHostOf(plugin).createConversation({ providerId: 'codex', sessionId: 'thread-1' });
       const archive = chatHostOf(plugin).conversationLifecycle.setArchived(conversation.id, true);
       await waitForCondition(() => setSessionsArchived.mock.calls.length === 1);
@@ -3320,7 +2946,7 @@ describe('ClaudianPlugin', () => {
       expect(disposeWorkspaces).not.toHaveBeenCalled();
 
       releaseArchive();
-      await Promise.all([archive, (plugin as any).applicationShutdownPromise]);
+      await Promise.all([archive, plugin['applicationShutdownPromise']]);
       expect(disposeWorkspaces).toHaveBeenCalledTimes(1);
       expect(Notice).not.toHaveBeenCalledWith(expect.stringContaining('could not archive or restore'));
     });
@@ -3328,37 +2954,56 @@ describe('ClaudianPlugin', () => {
     it('keeps the local archive when the native archive fails', async () => {
       await plugin.onload();
       ProviderWorkspaceRegistry.setServices('codex', {
-        sessionArchive: { setSessionsArchived: jest.fn().mockRejectedValue(new Error('codex unavailable')) },
+        sessionArchive: { setSessionsArchived: vi.fn().mockRejectedValue(new Error('codex unavailable')) },
       });
       const conversation = await chatHostOf(plugin).createConversation({ providerId: 'codex', sessionId: 'thread-1' });
 
       await chatHostOf(plugin).conversationLifecycle.setArchived(conversation.id, true);
 
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)?.isArchived).toBe(true);
+      expect(chatHostOf(plugin).getConversationMetadata(conversation.id)?.isArchived).toBe(true);
       expect(Notice).toHaveBeenCalledWith('Codex could not archive or restore its sessions: codex unavailable');
     });
 
     it('does not initialize providers without native session archive', async () => {
       await plugin.onload();
-      const ensureInitialized = jest.spyOn(ProviderWorkspaceRegistry, 'ensureInitialized');
+      const ensureInitialized = vi.spyOn(ProviderWorkspaceRegistry, 'ensureInitialized');
       const conversation = await chatHostOf(plugin).createConversation({ providerId: 'claude', sessionId: 'session-1' });
       ensureInitialized.mockClear();
 
       await chatHostOf(plugin).conversationLifecycle.setArchived(conversation.id, true);
 
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)?.isArchived).toBe(true);
+      expect(chatHostOf(plugin).getConversationMetadata(conversation.id)?.isArchived).toBe(true);
       expect(ensureInitialized).not.toHaveBeenCalled();
     });
   });
 
   describe('Linked content path events', () => {
+    async function detachedLinkedContentSession() {
+      mockApp.vault.getAbstractFileByPath = vi.fn().mockReturnValue(null);
+      const host = chatHostOf();
+      const conversation = await host.createConversation({ linkedContentPath: 'Projects/Old/Plan.md' });
+      const { attachment } = host.sessionRuntimes.acquire({ conversationId: conversation.id, providerId: conversation.providerId, draftModel: null }, { reveal: () => undefined });
+      const model = attachment.runtime.model;
+      await model.hydrate();
+      void attachment.runtime.turns.run(signal => new Promise<void>(resolve => signal.addEventListener('abort', () => resolve())));
+      host.sessionRuntimes.release(attachment);
+      const linked = model.linkedContentController;
+      vi.spyOn(linked, 'handleCreated');
+      vi.spyOn(linked, 'handleDeleted');
+      vi.spyOn(linked, 'handleRenamed');
+      return linked;
+    }
+
     it('coalesces vault refreshes while delivering every path event immediately', async () => {
       await plugin.onload();
-      const view = { handleLinkedContentCreated: jest.fn(), notifyConversationListChanged: jest.fn() };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([view as any]);
+      const linked = await detachedLinkedContentSession();
+      const second = await detachedLinkedContentSession();
+      const view = { notifyConversationListChanged: vi.fn() };
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(view)]);
       const listener = mockApp.vault.on.mock.calls.find((call: unknown[]) => call[0] === 'create')![1];
-      for (let index = 0; index < 20; index++) listener(new (TFile as any)(`note-${index}.md`));
-      expect(view.handleLinkedContentCreated).toHaveBeenCalledTimes(20);
+      for (let index = 0; index < 20; index++) listener(Object.assign(new TFile(), { path: `note-${index}.md` }));
+      expect(linked.handleCreated).toHaveBeenCalledTimes(20);
+      expect(second.handleCreated).toHaveBeenCalledTimes(20);
       expect(view.notifyConversationListChanged).not.toHaveBeenCalled();
       await new Promise(resolve => window.setTimeout(resolve, 75));
       expect(view.notifyConversationListChanged).toHaveBeenCalledTimes(1);
@@ -3385,20 +3030,20 @@ describe('ClaudianPlugin', () => {
       await chatHostOf(plugin).setLinkedContentPinned('Notes/Old.md', true);
       await chatHostOf(plugin).setLinkedContentPinned('Projects/Old/Plan.md', true);
 
-      await (plugin as any).vaultContentEvents.handleRename(
-        new (TFile as any)('Notes/New.md'),
+      await plugin['vaultContentEvents'].handleRename(
+        Object.assign(new TFile(), { path: 'Notes/New.md' }),
         'Notes/Old.md',
       );
-      await (plugin as any).vaultContentEvents.handleRename(
-        new (TFolder as any)('Projects/New'),
+      await plugin['vaultContentEvents'].handleRename(
+        Object.assign(new TFolder(), { path: 'Projects/New' }),
         'Projects/Old',
       );
 
-      expect(chatHostOf(plugin).getConversationSync(fileConversation.id)).toMatchObject({
+      expect(chatHostOf(plugin).getConversationMetadata(fileConversation.id)).toMatchObject({
         linkedContentPath: 'Notes/New.md',
         lastActivityAt: fileUpdatedAt,
       });
-      expect(chatHostOf(plugin).getConversationSync(folderConversation.id)).toMatchObject({
+      expect(chatHostOf(plugin).getConversationMetadata(folderConversation.id)).toMatchObject({
         linkedContentPath: 'Projects/New/Plan.md',
         lastActivityAt: folderUpdatedAt,
       });
@@ -3408,17 +3053,62 @@ describe('ClaudianPlugin', () => {
       ]);
     });
 
+    it.each(['queued', 'persisting'] as const)('applies a rename during %s creation once, preserving a later conversation at the reused path', async phase => {
+      await plugin.onload();
+      mockApp.workspace.getActiveFile = vi.fn().mockReturnValue(null);
+      mockApp.vault.getAbstractFileByPath = vi.fn().mockReturnValue(null);
+      const host = chatHostOf();
+      const { attachment } = host.sessionRuntimes.acquire(
+        { conversationId: null, providerId: 'claude', draftModel: null },
+        { reveal: () => undefined },
+      );
+      const model = attachment.runtime.model;
+      await model.hydrate();
+      const linked = model.linkedContentController;
+      linked.selectExplicit('Notes/Old.md');
+      const token = linked.beginSubmission();
+      const persistence = getConversationPersistence(plugin);
+      const save = persistence.saveMetadata.bind(persistence);
+      let releaseWrite!: () => void;
+      const saveSpy = vi.spyOn(persistence, 'saveMetadata').mockImplementationOnce(async (...args) => {
+        await new Promise<void>(resolve => { releaseWrite = resolve; });
+        await save(...args);
+      });
+      const blocking = phase === 'queued' ? host.createConversation() : undefined;
+      if (blocking) await waitForCondition(() => Boolean(releaseWrite));
+      const creating = model.conversationController.createConversation(token, { providerId: 'claude' });
+      if (!blocking) await waitForCondition(() => Boolean(releaseWrite));
+      const renaming = plugin['vaultContentEvents'].handleRename(
+        Object.assign(new TFile(), { path: 'Notes/New.md' }), 'Notes/Old.md',
+      );
+      // A separate new file/conversation can reuse the old path after the Vault event.
+      const laterCreation = host.createConversation({ linkedContentPath: 'Notes/Old.md' });
+      releaseWrite();
+      const [, , , later] = await Promise.all([blocking, creating, renaming, laterCreation]);
+
+      const createdId = attachment.runtime.conversationId!;
+      expect(host.getConversationMetadata(createdId)?.linkedContentPath).toBe('Notes/New.md');
+      expect(linked.getSnapshot()).toEqual({ mode: 'locked', path: 'Notes/New.md' });
+      expect(token.path).toBe('Notes/Old.md');
+      expect(host.getConversationMetadata(later.id)?.linkedContentPath).toBe('Notes/Old.md');
+      expect(saveSpy.mock.calls.filter(([metadata]) => metadata.id === createdId).at(-1)?.[0].linkedContentPath)
+        .toBe('Notes/New.md');
+      expect(saveSpy.mock.calls.filter(([metadata]) => metadata.id === later.id).at(-1)?.[0].linkedContentPath)
+        .toBe('Notes/Old.md');
+      host.sessionRuntimes.release(attachment);
+    });
+
     it('removes deleted file and folder paths from pinned Linked content', async () => {
       await plugin.onload();
       await chatHostOf(plugin).setLinkedContentPinned('Notes/Plan.md', true);
       await chatHostOf(plugin).setLinkedContentPinned('Projects/Archive/One.md', true);
       await chatHostOf(plugin).setLinkedContentPinned('Projects/Archive/Two.md', true);
 
-      await (plugin as any).vaultContentEvents.handleDelete(
-        new (TFile as any)('Notes/Plan.md'),
+      await plugin['vaultContentEvents'].handleDelete(
+        Object.assign(new TFile(), { path: 'Notes/Plan.md' }),
       );
-      await (plugin as any).vaultContentEvents.handleDelete(
-        new (TFolder as any)('Projects/Archive'),
+      await plugin['vaultContentEvents'].handleDelete(
+        Object.assign(new TFolder(), { path: 'Projects/Archive' }),
       );
 
       expect(plugin.settings.pinnedLinkedContentPaths).toEqual([]);
@@ -3426,18 +3116,17 @@ describe('ClaudianPlugin', () => {
 
     it('invalidates open history projections when unpinned targets disappear or reappear', async () => {
       await plugin.onload();
+      const linked = await detachedLinkedContentSession();
       const view = {
-        handleLinkedContentCreated: jest.fn(),
-        handleLinkedContentDeleted: jest.fn(),
-        notifyConversationListChanged: jest.fn(),
+        notifyConversationListChanged: vi.fn(),
       };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([view as any]);
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(view)]);
 
-      await (plugin as any).vaultContentEvents.handleDelete(
-        new (TFile as any)('Notes/Unpinned.md'),
+      await plugin['vaultContentEvents'].handleDelete(
+        Object.assign(new TFile(), { path: 'Notes/Unpinned.md' }),
       );
 
-      expect(view.handleLinkedContentDeleted).toHaveBeenCalledWith(
+      expect(linked.handleDeleted).toHaveBeenCalledWith(
         'Notes/Unpinned.md',
         false,
       );
@@ -3448,9 +3137,9 @@ describe('ClaudianPlugin', () => {
         (call: unknown[]) => call[0] === 'create',
       )?.[1];
       expect(createListener).toEqual(expect.any(Function));
-      createListener(new (TFile as any)('Notes/Unpinned.md'));
+      createListener(Object.assign(new TFile(), { path: 'Notes/Unpinned.md' }));
 
-      expect(view.handleLinkedContentCreated).toHaveBeenCalledWith('Notes/Unpinned.md');
+      expect(linked.handleCreated).toHaveBeenCalledWith('Notes/Unpinned.md');
       await new Promise(resolve => window.setTimeout(resolve, 75));
       expect(view.notifyConversationListChanged).toHaveBeenCalledTimes(2);
     });
@@ -3458,32 +3147,32 @@ describe('ClaudianPlugin', () => {
     it('refreshes a committed rename even when pinned-settings cleanup fails', async () => {
       await plugin.onload();
       const conversation = await chatHostOf(plugin).createConversation({ linkedContentPath: 'Notes/Old.md' });
-      const view = { handleLinkedContentRenamed: jest.fn(), notifyConversationListChanged: jest.fn() };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([view as any]);
-      jest.spyOn(PinnedLinkedContentPathCoordinator.prototype, 'rewritePaths')
+      const view = { handleLinkedContentRenamed: vi.fn(), notifyConversationListChanged: vi.fn() };
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(view)]);
+      vi.spyOn(PinnedLinkedContentPathCoordinator.prototype, 'rewritePaths')
         .mockRejectedValueOnce(new Error('settings unavailable'));
-      await expect((plugin as any).vaultContentEvents.handleRename(new (TFile as any)('Notes/New.md'), 'Notes/Old.md'))
+      await expect(plugin['vaultContentEvents'].handleRename(Object.assign(new TFile(), { path: 'Notes/New.md' }), 'Notes/Old.md'))
         .rejects.toThrow('settings unavailable');
-      expect(chatHostOf(plugin).getConversationSync(conversation.id)?.linkedContentPath).toBe('Notes/New.md');
+      expect(chatHostOf(plugin).getConversationMetadata(conversation.id)?.linkedContentPath).toBe('Notes/New.md');
       await new Promise(resolve => window.setTimeout(resolve, 75));
       expect(view.notifyConversationListChanged).toHaveBeenCalledTimes(1);
     });
 
     it('invalidates deleted targets even when pinned-settings cleanup fails', async () => {
       await plugin.onload();
+      const linked = await detachedLinkedContentSession();
       const view = {
-        handleLinkedContentDeleted: jest.fn(),
-        notifyConversationListChanged: jest.fn(),
+        notifyConversationListChanged: vi.fn(),
       };
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([view as any]);
-      jest.spyOn(PinnedLinkedContentPathCoordinator.prototype, 'removePaths')
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView(view)]);
+      vi.spyOn(PinnedLinkedContentPathCoordinator.prototype, 'removePaths')
         .mockRejectedValueOnce(new Error('settings unavailable'));
 
-      await expect((plugin as any).vaultContentEvents.handleDelete(
-        new (TFile as any)('Notes/Unpinned.md'),
+      await expect(plugin['vaultContentEvents'].handleDelete(
+        Object.assign(new TFile(), { path: 'Notes/Unpinned.md' }),
       )).rejects.toThrow('settings unavailable');
 
-      expect(view.handleLinkedContentDeleted).toHaveBeenCalledWith(
+      expect(linked.handleDeleted).toHaveBeenCalledWith(
         'Notes/Unpinned.md',
         false,
       );
@@ -3495,10 +3184,10 @@ describe('ClaudianPlugin', () => {
   describe('updateConversation', () => {
     it('keeps Linked content creation-only and routes Vault renames explicitly', async () => {
       await plugin.onload();
-      const notifyConversationListChanged = jest.fn();
-      jest.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([{
+      const notifyConversationListChanged = vi.fn();
+      vi.spyOn(viewsOf(plugin), 'getAllViews').mockReturnValue([createUnopenedView({
         notifyConversationListChanged,
-      } as any]);
+      })]);
 
       const conv = await chatHostOf(plugin).createConversation({
         linkedContentPath: 'Projects/Initial.md',
@@ -3508,15 +3197,14 @@ describe('ClaudianPlugin', () => {
         .toBe('Projects/Initial.md');
       notifyConversationListChanged.mockClear();
 
-      await expect((chatHostOf(plugin).updateConversation as any)(conv.id, {
+      await expect((chatHostOf(plugin).updateConversation)(conv.id, {
         linkedContentPath: 'Projects/Updated.md',
-      })).rejects.toThrow('immutable fields');
+      } as unknown as Parameters<ClaudianChatFeatureHost['updateConversation']>[1])).rejects.toThrow('immutable fields');
 
-      await chatHostOf(plugin).rewriteLinkedContentPaths(
-        'Projects/Initial.md',
-        'Projects/Updated.md',
-        false,
+      await plugin['vaultContentEvents'].handleRename(
+        Object.assign(new TFile(), { path: 'Projects/Updated.md' }), 'Projects/Initial.md',
       );
+      await new Promise(resolve => window.setTimeout(resolve, 75));
 
       expect(chatHostOf(plugin).getConversationList().find(({ id }) => id === conv.id)?.linkedContentPath)
         .toBe('Projects/Updated.md');
@@ -3535,7 +3223,7 @@ describe('ClaudianPlugin', () => {
       expect(notifyConversationListChanged).toHaveBeenCalledTimes(1);
     });
 
-    it('should preserve image data when updating conversation messages', async () => {
+    it('should preserve image data in retained conversation history', async () => {
       await plugin.onload();
 
       const conv = await chatHostOf(plugin).createConversation();
@@ -3559,7 +3247,8 @@ describe('ClaudianPlugin', () => {
         },
       ];
 
-      await chatHostOf(plugin).updateConversation(conv.id, { messages });
+      // History kept for a conversation no session has loaded, such as a new fork.
+      await chatHostOf(plugin).updateConversation(conv.id, { messages }, { retainHistory: true });
 
       const updated = await chatHostOf(plugin).getConversationById(conv.id);
       expect(updated?.messages).toEqual(messages);
@@ -3590,30 +3279,6 @@ describe('ClaudianPlugin', () => {
     });
   });
 
-  describe('getConversationList', () => {
-    it('should return preview from first user message', async () => {
-      await plugin.onload();
-
-      const conv = await chatHostOf(plugin).createConversation();
-      const initialList = chatHostOf(plugin).getConversationList();
-      expect(initialList.length).toBeGreaterThan(0);
-      expect(initialList[0]).toHaveProperty('id');
-      expect(initialList[0]).toHaveProperty('title');
-      expect(initialList[0]).toHaveProperty('messageCount');
-      expect(initialList[0]).toHaveProperty('preview');
-      await chatHostOf(plugin).updateConversation(conv.id, {
-        messages: [
-          { id: 'msg-1', role: 'user', content: 'Hello Claude', timestamp: Date.now() },
-        ],
-      });
-
-      const list = chatHostOf(plugin).getConversationList();
-      const meta = list.find(c => c.id === conv.id);
-
-      expect(meta?.preview).toContain('Hello Claude');
-    });
-  });
-
   describe('auto-archive inactive sessions', () => {
     const clock = testClock();
     const inactiveFor = (days: number): number => clock().getTime() - days * 86_400_000;
@@ -3626,13 +3291,13 @@ describe('ClaudianPlugin', () => {
 
     async function loadAllSessions(settings: Record<string, unknown>): Promise<Map<string, string>> {
       const files = installVaultFiles({ '.claudian/claudian-settings.json': JSON.stringify(settings) });
-      jest.spyOn(SessionStorage.prototype, 'scan').mockImplementation(async (options) => {
+      vi.spyOn(SessionStorage.prototype, 'scan').mockImplementation(async (options) => {
         options?.onBatch?.(deviceMetadataRecords(...sessions));
         return { records: deviceMetadataRecords(...sessions), complete: true, invalidMetadataCount: 0 };
       });
       mockMetadataSources(...sessions);
       await plugin.onload();
-      await (plugin as any).sessionMetadata.loadRemaining();
+      await plugin['sessionMetadata']['loadRemaining']();
       await new Promise(resolve => setImmediate(resolve));
       return files;
     }
@@ -3682,7 +3347,7 @@ describe('ClaudianPlugin', () => {
       const stalePath = `${getDeviceSessionsPath(getHostnameKey())}/stale-session.meta.json`;
       let releasePinWrite!: () => void;
       const pinWriteGate = new Promise<void>((resolve) => { releasePinWrite = resolve; });
-      const write = mockApp.vault.adapter.write.getMockImplementation();
+      const write = mockApp.vault.adapter.write.getMockImplementation()!;
       let isFirstStaleWrite = true;
       mockApp.vault.adapter.write.mockImplementation(async (path: string, content: string) => {
         if (path === stalePath && isFirstStaleWrite) {
@@ -3731,8 +3396,8 @@ describe('ClaudianPlugin', () => {
       });
 
       const updated = await chatHostOf(plugin).getConversationById(conv.id);
-      expect((updated?.providerState as any)?.previousProviderSessionIds).toEqual(['session-A']);
-      expect((updated?.providerState as any)?.providerSessionId).toBe('session-B');
+      expect((updated?.providerState)?.previousProviderSessionIds).toEqual(['session-A']);
+      expect((updated?.providerState)?.providerSessionId).toBe('session-B');
 
       // Further update should preserve previousProviderSessionIds
       await chatHostOf(plugin).updateConversation(conv.id, {
@@ -3740,7 +3405,7 @@ describe('ClaudianPlugin', () => {
       });
 
       const afterTitleUpdate = await chatHostOf(plugin).getConversationById(conv.id);
-      expect((afterTitleUpdate?.providerState as any)?.previousProviderSessionIds).toEqual(['session-A']);
+      expect((afterTitleUpdate?.providerState)?.previousProviderSessionIds).toEqual(['session-A']);
     });
 
     it('should handle empty previousProviderSessionIds array', async () => {
@@ -3755,7 +3420,7 @@ describe('ClaudianPlugin', () => {
       });
 
       const updated = await chatHostOf(plugin).getConversationById(conv.id);
-      expect((updated?.providerState as any)?.previousProviderSessionIds).toEqual([]);
+      expect((updated?.providerState)?.previousProviderSessionIds).toEqual([]);
     });
   });
 
@@ -3765,9 +3430,6 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
-        providerState: {
-          providerSessionId: 'session-with-image',
-        },
         messages: [
           {
             id: 'user-with-image',
@@ -3784,9 +3446,14 @@ describe('ClaudianPlugin', () => {
             }],
           },
         ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
+        providerState: {
+          providerSessionId: 'session-with-image',
+        },
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [
           {
             id: 'user-with-image',
@@ -3814,6 +3481,7 @@ describe('ClaudianPlugin', () => {
         undefined,
         undefined,
         expect.any(Object),
+        'latest-branch',
       );
       expect(loaded?.messages[0].images?.[0]).toMatchObject({
         id: 'img-blank',
@@ -3838,7 +3506,7 @@ describe('ClaudianPlugin', () => {
         sessionId: null,
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [
           { id: 'sdk-msg-1', role: 'user', content: 'Hello', timestamp: 1000 },
           { id: 'sdk-msg-2', role: 'assistant', content: 'Hi', timestamp: 1001 },
@@ -3863,6 +3531,7 @@ describe('ClaudianPlugin', () => {
         'asst-uuid-cutoff',
         undefined,
         expect.any(Object),
+        'exact',
       );
 
       // Messages should be loaded
@@ -3882,7 +3551,7 @@ describe('ClaudianPlugin', () => {
         },
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
@@ -3906,6 +3575,27 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
+        messages: [
+          {
+            id: 'assistant-1',
+            role: 'assistant',
+            content: '',
+            timestamp: 1000,
+            toolCalls: [
+              {
+                id: 'task-1',
+                name: 'Agent',
+                input: { description: 'Do sub task' },
+                status: 'completed',
+                result: 'Task completed',
+              },
+            ],
+            // Simulate partial persisted blocks that lost the task tool block.
+            contentBlocks: [{ type: 'text', content: 'Done' }],
+          },
+        ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
         providerState: {
           providerSessionId: 'session-subagent-recovery',
           subagentData: {
@@ -3921,34 +3611,15 @@ describe('ClaudianPlugin', () => {
                   input: { file_path: 'README.md' },
                   status: 'completed',
                   result: 'content',
-                } as any,
+                },
               ],
               isExpanded: false,
-            } as any,
+            },
           },
         },
-        messages: [
-          {
-            id: 'assistant-1',
-            role: 'assistant',
-            content: '',
-            timestamp: 1000,
-            toolCalls: [
-              {
-                id: 'task-1',
-                name: 'Agent',
-                input: { description: 'Do sub task' },
-                status: 'completed',
-                result: 'Task completed',
-              } as any,
-            ],
-            // Simulate partial persisted blocks that lost the task tool block.
-            contentBlocks: [{ type: 'text', content: 'Done' }] as any,
-          } as any,
-        ],
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
@@ -3960,6 +3631,7 @@ describe('ClaudianPlugin', () => {
         undefined,
         undefined,
         expect.any(Object),
+        'latest-branch',
       );
       expect(loaded?.messages[0].toolCalls?.find(tc => tc.id === 'task-1')).toEqual(
         expect.objectContaining({
@@ -3984,21 +3656,6 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
-        providerState: {
-          providerSessionId: 'session-subagent-merge',
-          subagentData: {
-            'task-merge-1': {
-              id: 'task-merge-1',
-              description: 'Recovered subagent',
-              mode: 'async',
-              asyncStatus: 'completed',
-              status: 'completed',
-              result: 'Short stale result',
-              toolCalls: [],
-              isExpanded: false,
-            } as any,
-          },
-        },
         messages: [
           {
             id: 'assistant-merge',
@@ -4012,14 +3669,31 @@ describe('ClaudianPlugin', () => {
                 input: { description: 'Do sub task', run_in_background: true },
                 status: 'completed',
                 result: 'Full SDK result from queue-operation',
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'subagent', subagentId: 'task-merge-1', mode: 'async' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'subagent', subagentId: 'task-merge-1', mode: 'async' }],
+          },
         ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
+        providerState: {
+          providerSessionId: 'session-subagent-merge',
+          subagentData: {
+            'task-merge-1': {
+              id: 'task-merge-1',
+              description: 'Recovered subagent',
+              mode: 'async',
+              asyncStatus: 'completed',
+              status: 'completed',
+              result: 'Short stale result',
+              toolCalls: [],
+              isExpanded: false,
+            },
+          },
+        },
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
@@ -4033,6 +3707,7 @@ describe('ClaudianPlugin', () => {
         undefined,
         undefined,
         expect.any(Object),
+        'latest-branch',
       );
       expect(taskTool?.result).toBe('Full SDK result from queue-operation');
       expect(taskTool?.subagent?.result).toBe('Full SDK result from queue-operation');
@@ -4044,6 +3719,9 @@ describe('ClaudianPlugin', () => {
       await plugin.onload();
 
       const conv = await chatHostOf(plugin).createConversation();
+      await chatHostOf(plugin).updateConversation(conv.id, {
+        messages: [],
+      }, { retainHistory: true });
       await chatHostOf(plugin).updateConversation(conv.id, {
         providerState: {
           providerSessionId: 'session-subagent-cache-richer',
@@ -4058,13 +3736,12 @@ describe('ClaudianPlugin', () => {
               toolCalls: [],
               isExpanded: false,
               agentId: 'agent-cache-richer',
-            } as any,
+            },
           },
         },
-        messages: [],
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [
           {
             id: 'assistant-cache-richer',
@@ -4089,10 +3766,10 @@ describe('ClaudianPlugin', () => {
                   isExpanded: false,
                   agentId: 'agent-cache-richer',
                 },
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'subagent', subagentId: 'task-merge-2', mode: 'async' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'subagent', subagentId: 'task-merge-2', mode: 'async' }],
+          },
         ],
         skippedLines: 0,
       });
@@ -4112,21 +3789,6 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
-        providerState: {
-          providerSessionId: 'session-sync-subagent-cleanup',
-          subagentData: {
-            'task-sync-1': {
-              id: 'task-sync-1',
-              description: 'Recovered sync subagent',
-              mode: 'sync',
-              asyncStatus: 'completed',
-              status: 'completed',
-              result: 'Recovered sync result',
-              toolCalls: [],
-              isExpanded: false,
-            } as any,
-          },
-        },
         messages: [
           {
             id: 'assistant-sync',
@@ -4140,14 +3802,31 @@ describe('ClaudianPlugin', () => {
                 input: { description: 'Do sync task' },
                 status: 'completed',
                 result: 'Sync result',
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'subagent', subagentId: 'task-sync-1', mode: 'sync' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'subagent', subagentId: 'task-sync-1', mode: 'sync' }],
+          },
         ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
+        providerState: {
+          providerSessionId: 'session-sync-subagent-cleanup',
+          subagentData: {
+            'task-sync-1': {
+              id: 'task-sync-1',
+              description: 'Recovered sync subagent',
+              mode: 'sync',
+              asyncStatus: 'completed',
+              status: 'completed',
+              result: 'Recovered sync result',
+              toolCalls: [],
+              isExpanded: false,
+            },
+          },
+        },
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
@@ -4166,6 +3845,9 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
+        messages: [],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
         providerState: {
           providerSessionId: 'session-async-sdk-terminal',
           subagentData: {
@@ -4178,13 +3860,12 @@ describe('ClaudianPlugin', () => {
               result: 'Still running',
               toolCalls: [],
               isExpanded: false,
-            } as any,
+            },
           },
         },
-        messages: [],
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [
           {
             id: 'assistant-sdk-terminal',
@@ -4209,10 +3890,10 @@ describe('ClaudianPlugin', () => {
                   isExpanded: false,
                   agentId: 'agent-sdk-terminal',
                 },
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'subagent', subagentId: 'task-async-sdk-terminal', mode: 'async' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'subagent', subagentId: 'task-async-sdk-terminal', mode: 'async' }],
+          },
         ],
         skippedLines: 0,
       });
@@ -4234,6 +3915,9 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
+        messages: [],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
         providerState: {
           providerSessionId: 'session-async-cache-terminal',
           subagentData: {
@@ -4247,13 +3931,12 @@ describe('ClaudianPlugin', () => {
               toolCalls: [],
               isExpanded: false,
               agentId: 'agent-cache-terminal',
-            } as any,
+            },
           },
         },
-        messages: [],
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [
           {
             id: 'assistant-sdk-running',
@@ -4278,10 +3961,10 @@ describe('ClaudianPlugin', () => {
                   isExpanded: false,
                   agentId: 'agent-cache-terminal',
                 },
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'subagent', subagentId: 'task-async-cache-terminal', mode: 'async' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'subagent', subagentId: 'task-async-cache-terminal', mode: 'async' }],
+          },
         ],
         skippedLines: 0,
       });
@@ -4303,21 +3986,6 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
-        providerState: {
-          providerSessionId: 'session-async-subagent-recovery',
-          subagentData: {
-            'task-async-1': {
-              id: 'task-async-1',
-              description: 'Recovered async subagent',
-              mode: 'async',
-              asyncStatus: 'completed',
-              status: 'completed',
-              result: 'Recovered async result',
-              toolCalls: [],
-              isExpanded: false,
-            } as any,
-          },
-        },
         messages: [
           {
             id: 'assistant-1',
@@ -4331,22 +3999,39 @@ describe('ClaudianPlugin', () => {
                 input: { description: 'Do background task', run_in_background: true },
                 status: 'completed',
                 result: 'Task started',
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'text', content: 'Started' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'text', content: 'Started' }],
+          },
         ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
+        providerState: {
+          providerSessionId: 'session-async-subagent-recovery',
+          subagentData: {
+            'task-async-1': {
+              id: 'task-async-1',
+              description: 'Recovered async subagent',
+              mode: 'async',
+              asyncStatus: 'completed',
+              status: 'completed',
+              result: 'Recovered async result',
+              toolCalls: [],
+              isExpanded: false,
+            },
+          },
+        },
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
 
       const loaded = await chatHostOf(plugin).getConversationById(conv.id);
       const block = loaded?.messages[0].contentBlocks?.find(
-        (b: any) => b.type === 'subagent' && b.subagentId === 'task-async-1'
-      ) as any;
+        (b) => b.type === 'subagent' && b.subagentId === 'task-async-1'
+      );
 
       expect(loaded?.messages[0].toolCalls?.find(tc => tc.id === 'task-async-1')).toEqual(
         expect.objectContaining({
@@ -4370,22 +4055,6 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
-        providerState: {
-          providerSessionId: 'session-async-subagent-tools',
-          subagentData: {
-            'task-async-tools': {
-              id: 'task-async-tools',
-              description: 'Recovered async subagent',
-              mode: 'async',
-              asyncStatus: 'completed',
-              status: 'completed',
-              result: 'Recovered async result',
-              agentId: 'agent-a123',
-              toolCalls: [],
-              isExpanded: false,
-            } as any,
-          },
-        },
         messages: [
           {
             id: 'assistant-1',
@@ -4399,27 +4068,46 @@ describe('ClaudianPlugin', () => {
                 input: { description: 'Do background task', run_in_background: true },
                 status: 'completed',
                 result: 'Task started',
-              } as any,
+              },
             ],
-            contentBlocks: [{ type: 'subagent', subagentId: 'task-async-tools', mode: 'async' }] as any,
-          } as any,
+            contentBlocks: [{ type: 'subagent', subagentId: 'task-async-tools', mode: 'async' }],
+          },
         ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
+        providerState: {
+          providerSessionId: 'session-async-subagent-tools',
+          subagentData: {
+            'task-async-tools': {
+              id: 'task-async-tools',
+              description: 'Recovered async subagent',
+              mode: 'async',
+              asyncStatus: 'completed',
+              status: 'completed',
+              result: 'Recovered async result',
+              agentId: 'agent-a123',
+              toolCalls: [],
+              isExpanded: false,
+            },
+          },
+        },
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
-      const loadSubagentToolsSpy = jest.spyOn(sdkSession, 'loadSubagentToolCalls').mockResolvedValue([
-        {
+      const loadSubagentToolsSpy = vi.spyOn(sdkSession, 'loadSubagentSidecar').mockResolvedValue({
+        toolCalls: [{
           id: 'sub-tool-1',
           name: 'Bash',
           input: { command: 'ls' },
           status: 'completed',
           result: 'ok',
           isExpanded: false,
-        } as any,
-      ]);
+        }],
+        finalResult: null,
+      });
 
       const loaded = await chatHostOf(plugin).getConversationById(conv.id);
       const taskTool = loaded?.messages[0].toolCalls?.find(tc => tc.id === 'task-async-tools');
@@ -4430,6 +4118,7 @@ describe('ClaudianPlugin', () => {
         'agent-a123',
         undefined,
         expect.any(Object),
+        { toolCalls: true, finalResult: false },
       );
       expect(taskTool?.subagent?.toolCalls).toEqual(
         expect.arrayContaining([
@@ -4450,6 +4139,17 @@ describe('ClaudianPlugin', () => {
 
       const conv = await chatHostOf(plugin).createConversation();
       await chatHostOf(plugin).updateConversation(conv.id, {
+        messages: [
+          {
+            id: 'assistant-1',
+            role: 'assistant',
+            content: 'Background work started',
+            timestamp: 1000,
+            contentBlocks: [{ type: 'text', content: 'Background work started' }],
+          },
+        ],
+      }, { retainHistory: true });
+      await chatHostOf(plugin).updateConversation(conv.id, {
         providerState: {
           providerSessionId: 'session-async-subagent-fallback',
           subagentData: {
@@ -4462,21 +4162,12 @@ describe('ClaudianPlugin', () => {
               result: 'Running in background',
               toolCalls: [],
               isExpanded: false,
-            } as any,
+            },
           },
         },
-        messages: [
-          {
-            id: 'assistant-1',
-            role: 'assistant',
-            content: 'Background work started',
-            timestamp: 1000,
-            contentBlocks: [{ type: 'text', content: 'Background work started' }] as any,
-          } as any,
-        ],
       });
 
-      const loadSpy = jest.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
+      const loadSpy = vi.spyOn(sdkSession, 'loadSDKSessionMessages').mockResolvedValue({
         messages: [],
         skippedLines: 0,
       });
@@ -4484,10 +4175,10 @@ describe('ClaudianPlugin', () => {
       const loaded = await chatHostOf(plugin).getConversationById(conv.id);
       const assistant = loaded?.messages.find(m => m.id === 'assistant-1');
       const block = assistant?.contentBlocks?.find(
-        (b: any) => b.type === 'subagent' && b.subagentId === 'task-async-orphan'
-      ) as any;
+        (b) => b.type === 'subagent' && b.subagentId === 'task-async-orphan'
+      );
 
-      expect(assistant?.toolCalls?.find((tc: any) => tc.id === 'task-async-orphan')).toEqual(
+      expect(assistant?.toolCalls?.find((tc) => tc.id === 'task-async-orphan')).toEqual(
         expect.objectContaining({
           id: 'task-async-orphan',
           name: TOOL_SUBAGENT,
@@ -4507,6 +4198,57 @@ describe('ClaudianPlugin', () => {
       );
 
       loadSpy.mockRestore();
+    });
+  });
+
+  describe('outside-client API', () => {
+    it('publishes the API and fires the turn-ended workspace event once a session settles', async () => {
+      await plugin.onload();
+      expect(plugin.api.version).toBe(1);
+      expect(plugin.api.getActiveSessionId()).toBeNull();
+      const host = chatHostOf();
+      const conversation = await host.createConversation();
+      const runtime = host.sessionRuntimes.ensure({ conversationId: conversation.id, providerId: conversation.providerId, draftModel: null });
+      let finish!: () => void;
+      const turn = runtime.turns.run(() => new Promise<void>(resolve => { finish = resolve; }));
+      await Promise.resolve();
+      expect(runtime.isWorking).toBe(true);
+      expect(mockApp.workspace.trigger).not.toHaveBeenCalled();
+      finish();
+      await turn;
+      expect(mockApp.workspace.trigger).toHaveBeenCalledTimes(1);
+      expect(mockApp.workspace.trigger).toHaveBeenCalledWith('claudian:turn-ended', { sessionId: conversation.id });
+    });
+
+    it('publishes session progress and interaction changes as workspace events', async () => {
+      await plugin.onload();
+      const host = chatHostOf();
+      const conversation = await host.createConversation();
+      const runtime = host.sessionRuntimes.ensure({ conversationId: conversation.id, providerId: conversation.providerId, draftModel: null });
+      runtime.signal({ type: 'progress', progress: { kind: 'text', messageId: 'm', blockIndex: 0, text: 'Hi' } });
+      runtime.signal({ type: 'interaction', interactionId: 'ask', pending: true });
+      runtime.signal({ type: 'interaction', interactionId: 'ask', pending: false });
+      expect(mockApp.workspace.trigger.mock.calls).toEqual([
+        ['claudian:turn-progress', { sessionId: conversation.id, kind: 'text', messageId: 'm', blockIndex: 0, text: 'Hi' }],
+        ['claudian:interaction-requested', { sessionId: conversation.id, interactionId: 'ask' }],
+        ['claudian:interaction-settled', { sessionId: conversation.id, interactionId: 'ask' }],
+      ]);
+    });
+
+    it('routes openSession through the workspace chat views once the user allows actions, refusing sessions that do not exist', async () => {
+      // A placement leaf whose view never mounts: reaching it proves the API opened through the workspace views.
+      const rightLeaf = { setViewState: vi.fn().mockResolvedValue(undefined) };
+      mockApp.workspace.getLeavesOfType.mockReturnValue([]);
+      mockApp.workspace.getRightLeaf.mockReturnValue(rightLeaf);
+      await plugin.onload();
+      // Acting members are off by default and follow the committed setting without republishing the API.
+      await expect(plugin.api.openSession('missing')).rejects.toThrow('Other plugins are not allowed to act through the Claudian API');
+      await chatHostOf().mutateSettings(settings => { settings.allowPluginAPIActions = true; });
+      await expect(plugin.api.openSession('missing')).rejects.toThrow('The session does not exist or is archived');
+      expect(rightLeaf.setViewState).not.toHaveBeenCalled();
+      const conversation = await chatHostOf().createConversation();
+      await expect(plugin.api.openSession(conversation.id)).rejects.toThrow('The chat view is not ready');
+      expect(rightLeaf.setViewState).toHaveBeenCalledWith({ type: VIEW_TYPE_CLAUDIAN, active: false });
     });
   });
 

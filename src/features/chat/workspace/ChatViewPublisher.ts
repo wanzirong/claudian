@@ -5,6 +5,7 @@ import type { ChatViewHost } from '@/features/chat/ChatFeatureHost';
 export interface ChatViewPublisherDeps {
   readonly views: { getAllViews(): readonly ChatViewHost[] };
   readonly zenMode: { reconcile(): void };
+  readonly fontScale: { reconcile(): void };
   readonly inactiveSessions: { request(): void };
   hasLoadedAllSessionMetadata(): boolean;
 }
@@ -22,22 +23,24 @@ export class ChatViewPublisher {
     const publish = (refresh: () => void): void => {
       try { refresh(); } catch (error) { errors.push(error); }
     };
-    const timestampsChanged = settings.showMessageTimestamps !== previous.showMessageTimestamps;
     const layoutChanged = settings.enableDualPane !== previous.enableDualPane || settings.dualPaneSide !== previous.dualPaneSide;
     const commandsChanged = JSON.stringify(settings.hiddenCommands) !== JSON.stringify(previous.hiddenCommands);
-    const contextChanged = JSON.stringify(settings.customContextLimits) !== JSON.stringify(previous.customContextLimits);
-    const sessionsChanged = settings.sessionManagerOrganization !== previous.sessionManagerOrganization
-      || settings.sessionManagerSort !== previous.sessionManagerSort;
-    if (timestampsChanged || layoutChanged || commandsChanged || contextChanged || sessionsChanged) {
+    const sessionsChanged = settings.enableAutoTitleGeneration !== previous.enableAutoTitleGeneration
+      || settings.sessionManagerOrganization !== previous.sessionManagerOrganization
+      || settings.sessionManagerSort !== previous.sessionManagerSort
+      || JSON.stringify(settings.projectOrder) !== JSON.stringify(previous.projectOrder)
+      || JSON.stringify(settings.expandedProjectIds) !== JSON.stringify(previous.expandedProjectIds);
+    const sendKeyChanged = settings.requireCommandOrControlEnterToSend !== previous.requireCommandOrControlEnterToSend;
+    if (layoutChanged || commandsChanged || sessionsChanged || sendKeyChanged) {
       for (const view of this.deps.views.getAllViews()) {
-        if (timestampsChanged) publish(() => view.refreshMessageTimestamps());
         if (layoutChanged) publish(() => view.refreshDualPaneLayout());
         if (commandsChanged) publish(() => view.updateHiddenCommands());
-        if (contextChanged) publish(() => view.refreshModelSelector());
+        if (sendKeyChanged) publish(() => view.refreshSendKeyHints());
         if (sessionsChanged) publish(() => view.notifyConversationListChanged());
       }
     }
     if (settings.enableZenMode !== previous.enableZenMode) publish(() => this.deps.zenMode.reconcile());
+    if (settings.chatFontScale !== previous.chatFontScale) publish(() => this.deps.fontScale.reconcile());
     if (
       settings.sessionAutoArchiveAfter !== previous.sessionAutoArchiveAfter
       && this.deps.hasLoadedAllSessionMetadata()
@@ -54,6 +57,17 @@ export class ChatViewPublisher {
         view.notifyConversationListChanged();
       } catch {
         // UI projection failures must not roll back a committed repository mutation.
+      }
+    }
+  }
+
+  /** Projects a session status change (work, attention) onto every view without re-listing sessions. */
+  notifySessionStatusChanged(): void {
+    for (const view of this.deps.views.getAllViews()) {
+      try {
+        view.notifySessionStatusChanged();
+      } catch {
+        // Status projection failures must not interrupt the session that changed.
       }
     }
   }

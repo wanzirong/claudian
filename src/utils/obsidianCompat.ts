@@ -1,5 +1,5 @@
 import type { EditorView } from '@codemirror/view';
-import type { App, Editor, TFile, Workspace, WorkspaceLeaf } from 'obsidian';
+import type { App, Editor, TFile } from 'obsidian';
 
 /**
  * Gets the CodeMirror EditorView from an Obsidian Editor.
@@ -10,15 +10,15 @@ export function getEditorView(editor: Editor): EditorView | undefined {
 }
 
 export function getVaultFileByPath(app: App, filePath: string): TFile | null {
+  // Obsidian falls back to its external-file manager when a vault lookup starts with `file:`.
+  if (/^file:/i.test(filePath)) {
+    return null;
+  }
   const file = app.vault.getAbstractFileByPath(filePath);
   if (isVaultFile(file)) {
     return file;
   }
   return null;
-}
-
-export async function revealWorkspaceLeaf(workspace: Workspace, leaf: WorkspaceLeaf): Promise<void> {
-  await workspace.revealLeaf(leaf);
 }
 
 function isVaultFile(value: unknown): value is TFile {

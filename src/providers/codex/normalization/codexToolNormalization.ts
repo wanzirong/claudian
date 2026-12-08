@@ -1,3 +1,6 @@
+import { isSessionTool } from '@/core/tools/toolNames';
+import { extractToolResultContent } from '@/core/tools/toolResultContent';
+import type { ToolProviderPayload } from '@/core/types';
 import { stringifyUnknown } from '@/utils/stringify';
 
 import { isCodexEncryptedMessage } from './codexSubagentNormalization';
@@ -51,11 +54,19 @@ export function isCodexInternalToolCall(rawName: string | undefined, namespace?:
 
 export function normalizeCodexToolName(rawName: string | undefined): string {
   if (!rawName) return 'tool';
+  const sessionName = rawName.startsWith('claudian_sessions__') ? rawName.slice('claudian_sessions__'.length) : rawName;
+  if (isSessionTool(sessionName)) return sessionName;
   if (NATIVE_TOOLS.has(rawName)) return rawName;
-  return TOOL_NAME_MAP[rawName] ?? rawName;
+  // Own entries only: prototype keys (e.g. constructor) stay unknown names verbatim.
+  return Object.hasOwn(TOOL_NAME_MAP, rawName) ? TOOL_NAME_MAP[rawName] : rawName;
+}
+
+function sessionToolPayload(rawName: string | undefined): Pick<NormalizedCodexToolCall, 'providerPayload'> {
+  return isSessionTool(normalizeCodexToolName(rawName)) ? { providerPayload: { rawName } } : {};
 }
 
 export interface NormalizedCodexToolCall {
+  providerPayload?: ToolProviderPayload;
   name: string;
   input: Record<string, unknown>;
 }
@@ -77,15 +88,17 @@ export function normalizeCodexToolCall(
   return {
     name: normalizeCodexToolName(rawName),
     input: normalizeCodexToolInput(rawName, rawInput),
+    ...sessionToolPayload(rawName),
   };
 }
 
 export function decodeCodexExecEnvelope(
   input: Record<string, unknown>,
 ): NormalizedCodexToolCall[] | null {
-  return decodeCodexExecEnvelopeCalls(input)?.map(({ name, input: normalizedInput }) => ({
+  return decodeCodexExecEnvelopeCalls(input)?.map(({ name, input: normalizedInput, providerPayload }) => ({
     name,
     input: normalizedInput,
+    ...(providerPayload ? { providerPayload } : {}),
   })) ?? null;
 }
 
@@ -110,6 +123,7 @@ export function decodeCodexExecEnvelopeCalls(
       rawInput,
       name: normalizeCodexToolName(call.name),
       input: normalizeCodexToolInput(call.name, rawInput),
+      ...sessionToolPayload(call.name),
     });
   }
 
@@ -408,6 +422,7 @@ function extractApplyPatch(
   if (argumentToken?.kind !== 'identifier') return null;
 
   let patch: string | null = null;
+  let declarationIndex = -1;
   for (let index = 0; index <= call.toolTokenIndex - 4; index += 1) {
     const declarationToken = tokens[index];
     if (
@@ -420,6 +435,19 @@ function extractApplyPatch(
       && tokens[index + 3]?.kind === 'string'
     ) {
       patch = tokens[index + 3]?.value ?? null;
+      declarationIndex = index;
+    }
+  }
+
+  // Real apply_patch scripts append after the declaration (`patch += "…"`). Earlier += runs before that initializer.
+  if (patch !== null) {
+    const name = argumentToken.value;
+    for (let index = declarationIndex + 4; index + 3 < call.openParenTokenIndex; index += 1) {
+      if (tokens[index]?.kind === 'identifier' && tokens[index]?.value === name
+        && tokens[index + 1]?.value === '+' && tokens[index + 2]?.value === '='
+        && tokens[index + 3]?.kind === 'string') {
+        patch += tokens[index + 3]?.value ?? '';
+      }
     }
   }
 
@@ -576,6 +604,7 @@ function normalizeQuestions(input: Record<string, unknown>): Array<Record<string
         : `Q${index + 1}`,
       options,
       multiSelect: Boolean(item.multiSelect ?? item.multi_select),
+      ...(item.isSecret === true ? { isSecret: true } : {}),
     };
   });
 }
@@ -744,6 +773,7 @@ interface CodexMCPResultPart {
 
 interface CodexMCPResultPayload {
   content?: CodexMCPResultPart[] | null;
+  structuredContent?: unknown;
 }
 
 export interface NormalizedCodexMCPToolState {
@@ -758,6 +788,12 @@ export function normalizeCodexMCPToolName(server: unknown, tool: unknown): strin
   const toolName = typeof tool === 'string' ? tool : '';
   if (!serverName && !toolName) return 'tool';
   return `mcp__${serverName}__${toolName}`;
+}
+
+/** Code Mode calls MCP tools by identifier-safe names, e.g. `github.fetch` as `github_fetch`. */
+export function codexScriptToolNamesMatch(requested: string, native: string): boolean {
+  const scriptName = (name: string) => (name.startsWith('mcp__') ? name.replace(/[^A-Za-z0-9_]/g, '_') : name);
+  return scriptName(requested) === scriptName(native);
 }
 
 export function normalizeCodexMCPToolInput(rawArguments: unknown): Record<string, unknown> {
@@ -778,7 +814,11 @@ export function normalizeCodexMCPToolState(
   rawError?: unknown,
 ): NormalizedCodexMCPToolState {
   const status = typeof rawStatus === 'string' ? rawStatus : '';
-  const error = typeof rawError === 'string' ? rawError : '';
+  const error = typeof rawError === 'string' ? rawError
+    : rawError !== null && typeof rawError === 'object' && !Array.isArray(rawError)
+      && typeof (rawError as Record<string, unknown>).message === 'string'
+      ? (rawError as { message: string }).message
+      : '';
   const resultText = extractCodexMCPResultText(resultPayload);
   const isTerminalStatus = status === 'completed' || isCodexFailedToolStatus(status);
   const isTerminal = isTerminalStatus || Boolean(error) || Boolean(resultText);
@@ -797,16 +837,29 @@ export function normalizeCodexMCPToolState(
   };
 }
 
+/** The visible result of a completed MCP item, live or persisted. */
+export function normalizeCodexMCPToolCompletion(
+  rawStatus: unknown,
+  resultPayload?: unknown,
+  rawError?: unknown,
+): { result: string; isError: boolean } {
+  const state = normalizeCodexMCPToolState(rawStatus, resultPayload, rawError);
+  // A completion without a terminal status or output did not report success.
+  return { result: state.result ?? 'Failed', isError: state.isError };
+}
+
 function extractCodexMCPResultText(resultPayload?: unknown): string {
   if (!resultPayload || typeof resultPayload !== 'object') return '';
 
-  const content = (resultPayload as CodexMCPResultPayload).content;
-  if (!Array.isArray(content)) return '';
-
-  return content
+  const { content, structuredContent } = resultPayload as CodexMCPResultPayload;
+  const text = Array.isArray(content) ? content
     .map(item => (typeof item?.text === 'string' ? item.text : ''))
     .filter(Boolean)
-    .join('\n');
+    .join('\n') : '';
+  const structured = extractToolResultContent(structuredContent, { fallbackIndent: 2 });
+  // A server that sends `structuredContent: {}` serializes to '{}'; do not append that to the text.
+  if (text && structured && structured !== '{}') return `${text}\n\n${structured}`;
+  return text || structured;
 }
 
 // ---------------------------------------------------------------------------
@@ -847,6 +900,11 @@ export function normalizeCodexToolResult(
   return unwrapTerminalResult(rawResult);
 }
 
+function isImageContentPart(part: unknown): boolean {
+  return !!part && typeof part === 'object' && !Array.isArray(part)
+    && (part as Record<string, unknown>).type === 'input_image';
+}
+
 export function stringifyCodexToolOutput(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === undefined) return '';
@@ -860,6 +918,11 @@ export function stringifyCodexToolOutput(value: unknown): string {
       })
       .filter(Boolean);
     if (textParts.length > 0) return textParts.join('');
+    // Image payloads have no text projection; stringifying them would copy base64 into result text.
+    const nonImageParts = value.filter(part => !isImageContentPart(part));
+    if (nonImageParts.length < value.length) {
+      return nonImageParts.length > 0 ? stringifyUnknown(nonImageParts) : '';
+    }
   }
 
   return stringifyUnknown(value);

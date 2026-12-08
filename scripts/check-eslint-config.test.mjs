@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import tsparser from '@typescript-eslint/parser';
 import { ESLint } from 'eslint';
 
-import { fileNamingRule } from '../eslint.config.mjs';
+import { chatLayersRule, fileNamingRule } from '../eslint.config.mjs';
 import packageJson from '../package.json' with { type: 'json' };
 
 for (const [name, code, rule] of [
@@ -136,7 +137,7 @@ test('file naming accepts acronym conventions and non-acronym words', () => {
     'CloudAuthorityURLs.ts', 'SQLJSSnapshotStore.ts', 'LANTLSIdentity.ts',
     'cliBinaryLocator.ts', 'acpConnection.ts', 'sdkMessages.ts', 'urlParser.ts',
     'PiExtensionUIBridge.dom.test.ts', 'api-client.ts', 'index.ts', 'types.ts',
-    'OpencodeSqliteReader.ts', 'ManagedStdioProcess.ts', 'windowsCmdShim.ts',
+    'SqliteReader.ts', 'ManagedStdioProcess.ts', 'windowsCmdShim.ts',
     'NoopTaskResultInterpreter.ts', 'SQLWasmAsset.ts', 'Client.ts', 'Clipboard.ts',
   ]) assert.deepEqual(reportsFor('/repo/src/' + name), [], name);
 });
@@ -165,4 +166,196 @@ test('the shared clock rejects fixed calendar anchors', async () => {
       assert.ok(result.messages.some(message => message.ruleId === 'no-restricted-syntax'), filePath);
     }
   }
+});
+
+
+test('test lint retains alias, callback, focused-test and suite-export checks', async () => {
+  const eslint = new ESLint();
+  for (const [code, rule] of [
+    ["test('alias', () => { expect(vi.fn()).toBeCalled(); });", 'vitest/no-alias-methods'],
+    ["test('callback', done => { expect(true).toBe(true); done(); });", 'vitest/no-done-callback'],
+    ["test.only('focused', () => { expect(true).toBe(true); });", 'vitest/no-focused-tests'],
+    ["export const value = 1; test('export', () => { expect(value).toBe(1); });", 'no-restricted-syntax'],
+  ]) {
+    const [result] = await eslint.lintText(code, { filePath: 'tests/unit/utils/example.test.ts' });
+    assert.ok(result.messages.some(message => message.ruleId === rule), JSON.stringify(result.messages));
+  }
+});
+
+test('test imports require declared packages, including Vitest factory imports', async () => {
+  const eslint = new ESLint();
+  const filePath = 'tests/helpers/dependencyProbe.ts';
+  const rule = 'local/declared-test-dependencies';
+  for (const code of [
+    "import value from 'js-yaml'; void value;",
+    "export { value } from '@undeclared/package/subpath';",
+    "export * from 'js-yaml';",
+    "void import('js-yaml');",
+    "void require('js-yaml');",
+    "void vi.importActual('js-yaml');",
+    "void vi.importMock('js-yaml');",
+    "vi.mock('js-yaml', async () => await vi.importActual('js-yaml'));",
+  ]) {
+    const [result] = await eslint.lintText(code, { filePath });
+    assert.ok(result.messages.some(message => message.ruleId === rule), code);
+  }
+  for (const code of [
+    "import { parse } from 'yaml'; void parse;",
+    "void import('@modelcontextprotocol/sdk/types.js');",
+    "void vi.importActual('obsidian');",
+    "void import('node:fs/promises'); void require('fs');",
+    "void import('@/utils/error'); void import('@test/helpers/testClock');",
+    "void import('./fixture'); void import('../fixture');",
+  ]) {
+    const [result] = await eslint.lintText(code, { filePath });
+    assert.equal(result.messages.filter(message => message.ruleId === rule).length, 0, code);
+  }
+});
+
+test('test suites and shared fixtures reject explicit any but accept unknown', async () => {
+  const eslint = new ESLint();
+  const rule = '@typescript-eslint/no-explicit-any';
+  for (const filePath of [
+    'tests/unit/utils/example.test.ts',
+    'tests/integration/app/example.test.ts',
+    'tests/helpers/example.ts',
+    'tests/__mocks__/example.ts',
+  ]) {
+    for (const code of [
+      'export type Fixture = any;',
+      'export const fixture = {} as any;',
+    ]) {
+      const [result] = await eslint.lintText(code, { filePath });
+      assert.ok(result.messages.some(message => message.ruleId === rule), `${filePath}: ${code}`);
+    }
+    const [result] = await eslint.lintText('export type Fixture = unknown;', { filePath });
+    assert.equal(result.messages.filter(message => message.ruleId === rule).length, 0, filePath);
+  }
+});
+
+test('tests use the shared Obsidian fake and seeded installation key instead of per-file module mocks', async () => {
+  const eslint = new ESLint();
+  const filePaths = [
+    'tests/unit/utils/example.test.ts',
+    'tests/integration/app/example.test.ts',
+    'tests/helpers/example.ts',
+  ];
+  const restricted = ['obsidian', '@/core/device/InstallationKey'].flatMap(source =>
+    ['vi', 'vitest'].flatMap(api => ['mock', 'doMock'].flatMap(method => [
+      `${api}.${method}('${source}', () => ({}));`,
+      `${api}.${method}(import('${source}'), () => ({}));`,
+    ])));
+  for (const filePath of filePaths) {
+    for (const code of restricted) {
+      const [result] = await eslint.lintText(code, { filePath });
+      assert.ok(result.messages.some(message => message.ruleId === 'no-restricted-syntax'), `${filePath}: ${code}`);
+    }
+    for (const code of [
+      "vi.mock('node:fs', () => ({}));",
+      "vi.spyOn(app.vault, 'read').mockRejectedValueOnce(new Error('Disk unavailable'));",
+      "void vi.importActual('obsidian');",
+    ]) {
+      const [result] = await eslint.lintText(code, { filePath });
+      assert.equal(result.messages.filter(message => message.ruleId === 'no-restricted-syntax').length, 0, `${filePath}: ${code}`);
+    }
+  }
+});
+
+// Drives the rule directly, like reportsFor above, so absolute and Windows paths reach it unchanged.
+function chatLayerReports(physicalFilename, code) {
+  const reported = [];
+  const visitor = chatLayersRule.create({
+    physicalFilename,
+    report: ({ messageId, data }) => reported.push(chatLayersRule.meta.messages[messageId]
+      .replace(/\{\{(\w+)\}\}/g, (_, key) => data[key])),
+  });
+  const visit = node => {
+    if (!node || typeof node.type !== 'string') return;
+    visitor[node.type]?.(node);
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'parent') continue;
+      for (const child of Array.isArray(value) ? value : [value]) {
+        if (child && typeof child === 'object') visit(child);
+      }
+    }
+  };
+  visit(tsparser.parse(code, { sourceType: 'module', ecmaVersion: 'latest' }));
+  return reported;
+}
+
+test('chat layers are enforced for source files', async () => {
+  const config = await new ESLint().calculateConfigForFile('src/features/chat/state/ChatState.ts');
+
+  assert.deepEqual(config.rules['local/chat-layers'], [2]);
+});
+
+test('chat layers reject imports of a later module by alias, relative path, re-export or dynamic import', () => {
+  for (const prefix of ['/repo/', 'D:\\repo\\']) {
+    for (const [file, code] of [
+      ['src/features/chat/state/ChatState.ts', "import type { TurnCoordinator } from '@/features/chat/turns/TurnCoordinator';"],
+      ['src/features/chat/state/ChatState.ts', "import { TurnCoordinator } from '../turns/TurnCoordinator';"],
+      ['src/features/chat/rendering/tools/ToolRenderer.ts', "export { ChatState } from '../../state/ChatState';"],
+      ['src/features/chat/conversation/ConversationLifecycle.ts', "export * from '@/features/chat/tabs/ChatTab';"],
+      ['src/features/chat/utils/animationFrame.ts', "void import('@/features/chat/rendering/MessageRenderer');"],
+      // Later modules of the same layer are rejected too, so folders cannot import each other.
+      ['src/features/chat/conversation/ConversationController.ts', "import type { ChatSessionRuntime } from '@/features/chat/sessions/ChatSessionRuntime';"],
+      ['src/features/chat/projects/projectActions.ts', "import { showMenuAt } from '../session-manager/SessionSurfaceShared';"],
+      // An alias path is resolved before its folder is read.
+      ['src/features/chat/state/ChatState.ts', "export type { ChatSessionRuntime } from '@/features/chat/state/../sessions/ChatSessionRuntime';"],
+    ]) {
+      const reports = chatLayerReports(prefix + file, code);
+      assert.equal(reports.length, 1, `${prefix}${file}: ${code}`);
+      assert.match(reports[0], /must not import/);
+    }
+  }
+});
+
+test('chat layers allow earlier-module, own-folder, hub and non-chat imports', () => {
+  for (const [file, code] of [
+    ['src/features/chat/turns/TurnCoordinator.ts', "import type { TurnActivity } from '@/features/chat/state/types';"],
+    ['src/features/chat/sessions/SessionModel.ts', "import { InputController } from '@/features/chat/input/InputController';"],
+    ['src/features/chat/rendering/MessageRenderer.ts', "import { renderSubagent } from './subagents/SubagentRenderer';"],
+    ['src/features/chat/tabs/TabBar.ts', "import { TabId } from './ChatTab';"],
+    ['src/features/chat/rendering/MessageRenderer.ts', "import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';"],
+    ['src/features/chat/composer/toolbar/types.ts', "import type { ChatSettings } from '../../ChatSettings';"],
+    ['src/features/chat/utils/rewind.ts', "import type { ChatMessage } from '@/core/types';"],
+    ['src/features/chat/state/ChatState.ts', "import { t } from '../../../i18n/i18n';"],
+    ['src/features/chat/ClaudianView.ts', "import { TabManager } from '@/features/chat/tabs/TabManager';"],
+    ['src/features/settings/ClaudianSettings.ts', "import { TabManager } from '@/features/chat/tabs/TabManager';"],
+  ]) {
+    assert.deepEqual(chatLayerReports('/repo/' + file, code), [], `${file}: ${code}`);
+  }
+});
+
+test('chat hub contracts may import any layer for types only', () => {
+  const hub = '/repo/src/features/chat/ChatFeatureHost.ts';
+  assert.deepEqual(chatLayerReports(hub, "import type { ChatTab } from '@/features/chat/tabs/ChatTab';"), []);
+  assert.deepEqual(chatLayerReports(hub, "import { type ChatTab } from '@/features/chat/tabs/ChatTab';"), []);
+  assert.deepEqual(chatLayerReports(hub, "import type { ChatSettings } from './ChatSettings';"), []);
+  for (const code of [
+    "import { TabManager } from '@/features/chat/tabs/TabManager';",
+    "import { type ChatTab, TabManager } from '@/features/chat/tabs/TabManager';",
+    "export { TabManager } from './tabs/TabManager';",
+    // Hubs are exempt as targets, but a hub's own value import of another hub is still runtime coupling.
+    "import { getChatSettingsSnapshot } from './ChatSettings';",
+    "export { getChatSettingsSnapshot } from '@/features/chat/ChatSettings';",
+  ]) {
+    const reports = chatLayerReports(hub, code);
+    assert.equal(reports.length, 1, code);
+    assert.match(reports[0], /may only type-import/);
+  }
+});
+
+test('chat layers require every chat folder and root file to be assigned a layer', () => {
+  const newFolder = chatLayerReports('/repo/src/features/chat/history/HistoryList.ts', "import type { ChatMessage } from '@/core/types';");
+  assert.equal(newFolder.length, 1);
+  assert.match(newFolder[0], /'history' has no layer/);
+
+  const newRootFile = chatLayerReports('/repo/src/features/chat/ChatShortcuts.ts', '');
+  assert.equal(newRootFile.length, 1);
+  assert.match(newRootFile[0], /'ChatShortcuts' has no layer/);
+
+  const unknownTarget = chatLayerReports('/repo/src/features/chat/tabs/TabBar.ts', "import { list } from '@/features/chat/history/HistoryList';");
+  assert.equal(unknownTarget.length, 1);
+  assert.match(unknownTarget[0], /'history' has no layer/);
 });

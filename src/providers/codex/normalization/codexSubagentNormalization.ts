@@ -88,7 +88,7 @@ export function extractCodexWaitResult(raw: string | undefined): CodexWaitResult
   for (const snapshot of extractCodexAgentSnapshots(parsed)) {
     if (snapshot.status === 'completed') {
       statuses[snapshot.agentId] = { completed: snapshot.result || 'DONE' };
-    } else if (snapshot.status === 'error') {
+    } else if (snapshot.status === 'error' || snapshot.status === 'cancelled') {
       statuses[snapshot.agentId] = { error: snapshot.result || 'Agent stopped' };
     }
   }
@@ -123,9 +123,13 @@ function normalizeCodexAgentStatus(
     const normalized = value.trim().toLowerCase();
     if (!normalized) return null;
     if (normalized === 'shutdown') return { status: 'error', result: 'Agent shut down', unavailable: true };
-    if (normalized === 'notfound') return { status: 'error', result: 'Agent not found', unavailable: true };
-    if (/interrupt|cancel|error|fail|kill/.test(normalized)) {
+    if (normalized === 'notfound' || normalized === 'not_found') return { status: 'error', result: 'Agent not found', unavailable: true };
+    if (/error|fail/.test(normalized)) {
       return { result: value.trim(), status: 'error' };
+    }
+    // An interrupt stopped the agent; it did not fail.
+    if (/interrupt|cancel|kill/.test(normalized)) {
+      return { result: value.trim(), status: 'cancelled' };
     }
     if (/complete|success|finish|done/.test(normalized)) {
       return { result: 'DONE', status: 'completed' };
@@ -138,11 +142,16 @@ function normalizeCodexAgentStatus(
 
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const status = value as Record<string, unknown>;
-  if (typeof status.completed === 'string') {
+  if (typeof status.completed === 'string' || status.completed === null) {
     return { result: status.completed || 'DONE', status: 'completed' };
   }
-  const failure = firstString(status, ['error', 'failed', 'interrupted']);
+  if (typeof status.errored === 'string') {
+    return { result: status.errored || 'Agent stopped', status: 'error' };
+  }
+  const failure = firstString(status, ['error', 'failed']);
   if (failure) return { result: failure, status: 'error' };
+  const interrupted = firstString(status, ['interrupted']);
+  if (interrupted) return { result: interrupted, status: 'cancelled' };
 
   const state = firstString(status, ['state', 'status']);
   const result = firstString(status, ['output', 'result', 'message']);
@@ -216,9 +225,10 @@ function resolveCodexWaitCompletion(
         const snapshot = parsed
           ? findCodexAgentSnapshot(parsed, spawnResult)
           : undefined;
-        completion = previous?.status === 'completed' ? previous
+        // Closing keeps an outcome the agent already had; only a still-running agent was interrupted.
+        completion = previous && previous.status !== 'running' ? previous
           : snapshot && snapshot.status !== 'running' ? snapshot : {
-          status: 'error',
+          status: 'cancelled',
           result: 'Agent interrupted',
         };
       }
@@ -234,9 +244,9 @@ function resolveCodexWaitCompletion(
       && getCodexLifecycleTargetIds(toolCall).some(id => id === spawnResult.agentId || spawnResult.aliases?.includes(id))) {
       snapshot = normalizeCodexAgentStatus(parsed?.status) ?? undefined;
     }
-    // Disposing a finished agent does not invalidate its answer. A subsequent
+    // Disposing a finished agent does not change how it ended. A subsequent
     // running snapshot still starts a new cycle and can settle independently.
-    if (snapshot && !(completion.status === 'completed' && snapshot.unavailable)) completion = snapshot;
+    if (snapshot && !(completion.status !== 'running' && snapshot.unavailable)) completion = snapshot;
   }
 
   return completion;
@@ -294,10 +304,6 @@ export function buildCodexSubagentInfo(
     toolCalls: [],
     ...(spawnResult.agentId ? { agentId: spawnResult.agentId } : {}),
   };
-}
-
-export function isCodexSubagentSpawnToolCall(toolCall: ToolCallInfo): boolean {
-  return toolCall.name === TOOL_SPAWN_AGENT;
 }
 
 function getCodexLifecycleTargetIds(toolCall: ToolCallInfo): string[] {

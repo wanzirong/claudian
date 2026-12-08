@@ -1,7 +1,10 @@
+import { t } from '@/i18n/i18n';
+
 import type { StreamChunk, SubagentInfo } from '../../../core/types';
 import { applyCodexSubagentActivity } from '../normalization/codexSubagentActivity';
 import type { SubAgentActivityItem, Thread, Turn } from '../runtime/codexAppServerTypes';
 import { CodexNotificationRouter } from '../runtime/CodexNotificationRouter';
+import { describeAutoReview, describeReviewAction, isReportedReview } from '../runtime/notifications/codexAutoReview';
 
 interface TrackedAgent {
   info: SubagentInfo;
@@ -25,10 +28,6 @@ export class CodexSubagentTracker {
     private readonly workingDirectory?: () => string,
   ) {}
 
-  hasBackgroundWork(): boolean {
-    return [...this.agents.values()].some(agent => agent.info.status === 'running');
-  }
-
   threadClosed(threadId: string): void {
     const agent = this.agents.get(threadId);
     if (!agent) return;
@@ -39,10 +38,17 @@ export class CodexSubagentTracker {
 
   clear(): void { this.agents.clear(); }
 
+  /** The spawn card and label of a child thread's agent, once its activity has been seen. */
+  describe(threadId: string): { cardId: string; description: string; since?: number } | undefined {
+    const info = this.agents.get(threadId)?.info;
+    return info ? { cardId: info.id, description: info.description, ...(info.startedAt ? { since: info.startedAt } : {}) } : undefined;
+  }
+
   seed(thread: Thread): void {
     for (const turn of thread.turns) {
       for (const item of turn.items) {
-        if (item.type === 'subAgentActivity') this.activity(item, turn.id, false);
+        // A child's message back to this thread targets the parent, not a new child.
+        if (item.type === 'subAgentActivity' && item.agentThreadId !== thread.id) this.activity(item, turn.id, false);
       }
     }
   }
@@ -79,6 +85,15 @@ export class CodexSubagentTracker {
       this.publish({ ...agent.info });
       void this.hydrate(item.agentThreadId, agent);
     }
+  }
+
+  /**
+   * Activity a child thread records about another agent. Only its own descendants are its
+   * subagents; messages to its parent or siblings target agents this tracker already owns.
+   */
+  childActivity(sourceThreadId: string, item: SubAgentActivityItem, turnId: string): void {
+    const source = this.agents.get(sourceThreadId);
+    if (source && item.agentPath.startsWith(`${source.agentPath}/`)) this.activity(item, turnId);
   }
 
   turnStarted(threadId: string, turnId: string): boolean {
@@ -132,7 +147,29 @@ export class CodexSubagentTracker {
   }
 
   private routerFor(agent: TrackedAgent): CodexNotificationRouter {
-    return agent.router ??= new CodexNotificationRouter(chunk => this.applyToolChunk(agent, chunk), this.workingDirectory?.(), true);
+    return agent.router ??= new CodexNotificationRouter(
+      chunk => this.applyToolChunk(agent, chunk), this.workingDirectory?.(), true, (phase, event) => {
+        const id = `auto-review:${event.reviewId}`;
+        if (phase === 'completed' && !isReportedReview(event)) {
+          this.removeTool(agent, id);
+          return;
+        }
+        const action = describeReviewAction(event.action);
+        const description = phase === 'completed' ? action : t('chat.approval.review.inProgress', { action });
+        this.applyToolChunk(agent, { type: 'tool_use', id, name: 'auto_review', input: { description } });
+        if (phase === 'completed') {
+          this.applyToolChunk(agent, { type: 'tool_result', id, content: describeAutoReview(event, false), isError: true });
+        }
+      },
+    );
+  }
+
+  private removeTool(agent: TrackedAgent, id: string): void {
+    const tools = agent.info.toolCalls.filter(tool => tool.id !== id);
+    if (tools.length === agent.info.toolCalls.length) return;
+    agent.revision += 1;
+    agent.info = { ...agent.info, toolCalls: tools };
+    this.publish({ ...agent.info });
   }
 
   private applyToolChunk(agent: TrackedAgent, chunk: StreamChunk): void {
@@ -196,10 +233,16 @@ export class CodexSubagentTracker {
 }
 
 export function getCodexChildTurnOutcome(turn: Turn): Pick<SubagentInfo, 'status' | 'result'> {
-  const result = turn.items.filter(item => item.type === 'agentMessage'
+  const finalText = turn.items.filter(item => item.type === 'agentMessage'
     && item.phase === 'final_answer').map(item => item.type === 'agentMessage' ? item.text : '').join('\n\n');
+  // Native clients also accept an unphased last message when the turn completed.
+  const unphased = turn.status === 'completed'
+    ? turn.items.filter(item => item.type === 'agentMessage' && item.phase == null).at(-1)
+    : undefined;
+  const result = finalText || (unphased?.type === 'agentMessage' ? unphased.text : undefined);
   return {
-    status: turn.status === 'inProgress' ? 'running' : turn.status === 'completed' ? 'completed' : 'error',
+    // Codex reports a child turn any stop ended as interrupted: the agent's own Stop or the main Stop.
+    status: turn.status === 'inProgress' ? 'running' : turn.status === 'completed' ? 'completed' : turn.status === 'interrupted' ? 'cancelled' : 'error',
     result: result || turn.error?.message || undefined,
   };
 }

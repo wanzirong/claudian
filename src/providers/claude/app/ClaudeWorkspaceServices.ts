@@ -18,7 +18,7 @@ import {
   createClaudeModels,
   discoverClaudeModels,
 } from '../runtime/ClaudeModels';
-import type { ClaudeRuntimeCatalog } from '../runtime/probeClaudeModels';
+import { type ClaudeRuntimeCatalog, probeClaudeCatalog } from '../runtime/probeClaudeModels';
 import { createClaudeSettingsTabRenderer } from '../ui/ClaudeSettingsTab';
 
 export interface ClaudeWorkspaceServices extends ProviderWorkspaceServices {
@@ -38,11 +38,17 @@ export async function createClaudeWorkspaceServices(
   plugin: ProviderHost,
   options: ClaudeWorkspaceServicesOptions = {},
 ): Promise<ClaudeWorkspaceServices> {
+  const runtimeHost = plugin.getRuntimeHost('claude');
   const cliResolver = new ClaudeCLIResolver();
-  const modelCatalog = createClaudeModels(plugin, signal => discoverClaudeModels(plugin, signal, options.catalogProbe));
-
   const commandCatalog = new ClaudeCommandCatalog(
-    options.commandProbe ?? (signal => probeRuntimeCommands(plugin, signal)),
+    options.commandProbe ?? (signal => probeRuntimeCommands(runtimeHost, signal)),
+  );
+  // One Claude Code initialization answers both catalogs; model discovery hands its commands over.
+  const catalogProbe: ClaudeCatalogProbe = options.catalogProbe
+    ?? ((host, signal) => probeClaudeCatalog(host, signal, commandCatalog.acceptSharedProbe()));
+  const modelCatalog = createClaudeModels(
+    runtimeHost,
+    signal => discoverClaudeModels(runtimeHost, signal, catalogProbe),
   );
   let transitioning = false;
   let disposed = false;
@@ -69,7 +75,7 @@ export async function createClaudeWorkspaceServices(
     modelCatalog,
     async publishSessionCatalog(catalog) {
       // A session reporting across an environment transition may describe the old runtime.
-      await applySessionClaudeCatalog(plugin, catalog, () => !disposed && !transitioning);
+      await applySessionClaudeCatalog(runtimeHost, catalog, () => !disposed && !transitioning);
     },
     dispose() {
       if (disposePromise) return disposePromise;

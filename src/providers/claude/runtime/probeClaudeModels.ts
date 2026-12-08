@@ -1,8 +1,10 @@
 import type { ModelInfo, SDKControlInitializeResponse } from '@anthropic-ai/claude-agent-sdk';
 
-import type { ProviderHost } from '../../../core/providers/ProviderHost';
+import type { ProviderRuntimeHost } from '../../../core/providers/ProviderRuntimeHost';
+import type { SharedCommandProbeResult } from '../commands/ClaudeCommandCatalog';
+import { mapSDKCommands } from '../commands/probeRuntimeCommands';
+import { decodeOutputStyles } from '../config';
 import type { ClaudeDiscoveredModel } from '../models';
-import { decodeOutputStyles } from '../settings';
 import { isEffortLevel } from '../types/models';
 import { probeClaudeRuntime } from './probeClaudeRuntime';
 
@@ -35,10 +37,16 @@ export function toClaudeRuntimeCatalog(
   };
 }
 
-/** Claude Code's reported catalog, read from an independent SDK initialization. */
+/**
+ * Claude Code's reported catalog, read from an independent SDK initialization. The same answer
+ * lists commands and skills; `onCommands` receives them so command discovery needs no second launch.
+ */
 export async function probeClaudeCatalog(
-  host: ProviderHost,
+  host: ProviderRuntimeHost,
   signal?: AbortSignal,
+  onCommands?: SharedCommandProbeResult,
 ): Promise<ClaudeRuntimeCatalog> {
-  return toClaudeRuntimeCatalog(await probeClaudeRuntime(host, signal));
+  const initialization = await probeClaudeRuntime(host, signal);
+  onCommands?.(mapSDKCommands(initialization.commands, initialization.skills));
+  return toClaudeRuntimeCatalog(initialization);
 }

@@ -7,7 +7,8 @@ import { normalizeLinkedContentPath } from '../../core/path/LinkedContentPath';
 import {
   migrateHiddenCommands,
 } from '../../core/providers/commands/hiddenCommands';
-import { decodeProviderModelSelectionId, toProviderRuntimeModelId } from '../../core/providers/modelSelection';
+import { decodeModelAliases } from '../../core/providers/models/modelAliases';
+import { toProviderRuntimeModelId } from '../../core/providers/modelSelection';
 import {
   getSharedEnvironmentVariables
 } from '../../core/providers/providerEnvironment';
@@ -24,6 +25,7 @@ import {
   type ProviderConfigMap,
   type SessionManagerOrganization,
   type StoredChatModelSelection,
+  type StoredInlineEditModelSelection,
   type ZenModePosition,
 } from '../../core/types/settings';
 import { DEFAULT_CLAUDIAN_SETTINGS } from './defaultSettings';
@@ -40,6 +42,10 @@ const RETIRED_SHARED_SETTING_FIELDS = [
   'persistentExternalContextPaths',
   'hiddenProviderCommands',
   'maxWarmAgentProcesses',
+  'projectSort',
+  'showMessageTimestamps',
+  'pendingProviderSessionInvalidations',
+  'customContextLimits',
 ] as const;
 
 function getProviderSettingsAdapters() {
@@ -66,6 +72,12 @@ function normalizeEnableDualPane(value: unknown): boolean {
   return typeof value === 'boolean'
     ? value
     : DEFAULT_CLAUDIAN_SETTINGS.enableDualPane;
+}
+
+function normalizeEnableFlavorTexts(value: unknown): boolean {
+  return typeof value === 'boolean'
+    ? value
+    : DEFAULT_CLAUDIAN_SETTINGS.enableFlavorTexts;
 }
 
 function normalizeEnableZenMode(value: unknown): boolean {
@@ -195,7 +207,6 @@ function normalizeLoadedProviderConfigs(settings: Record<string, unknown>): {
   let changed = false;
 
   for (const { adapter, providerId } of getProviderSettingsAdapters()) {
-    const fields = adapter.runtimeOnlyFields ?? [];
     const config = providerConfigs[providerId];
     if (!config) {
       continue;
@@ -204,13 +215,6 @@ function normalizeLoadedProviderConfigs(settings: Record<string, unknown>): {
     const projected = adapter.projectPersistedConfig?.(settings);
     if (projected) {
       changed = JSON.stringify(projected) !== JSON.stringify(config) || changed;
-    }
-
-    for (const field of fields) {
-      if (field in config) {
-        delete config[field];
-        changed = true;
-      }
     }
   }
 
@@ -222,9 +226,7 @@ function projectPersistableProviderConfigs(settings: Record<string, unknown>): P
   for (const { adapter, providerId } of getProviderSettingsAdapters()) {
     const config = providerConfigs[providerId];
     if (!config) continue;
-    const persisted = adapter.projectPersistedConfig?.(settings) ?? config;
-    for (const field of adapter.runtimeOnlyFields ?? []) delete persisted[field];
-    providerConfigs[providerId] = persisted;
+    providerConfigs[providerId] = adapter.projectPersistedConfig?.(settings) ?? config;
   }
   return providerConfigs;
 }
@@ -233,7 +235,6 @@ function projectPersistableProviderConfigs(settings: Record<string, unknown>): P
 function pruneDeselectedProviderProjections(settings: Record<string, unknown>): Record<string, unknown> {
   const cleaned = { ...settings };
   const configs = normalizeProviderConfigs(settings.providerConfigs);
-  const contextLimitMatchers: Array<(model: string) => boolean> = [];
   for (const providerId of ProviderRegistry.getRegisteredProviderIds()) {
     const selected = configs[providerId]?.visibleModels;
     if (!Array.isArray(selected)) continue;
@@ -242,16 +243,6 @@ function pruneDeselectedProviderProjections(settings: Record<string, unknown>): 
       ui.normalizeAvailableModelSelection?.(id, settings) ?? id,
       settings,
     ));
-    const normalizeContextModel = (id: string) => {
-      const normalized = normalize(id);
-      return normalized.toLowerCase();
-    };
-    const selectedContextModels = new Set(selected.filter((id): id is string => typeof id === 'string')
-      .map(normalizeContextModel));
-    contextLimitMatchers.push(model => {
-      const owner = decodeProviderModelSelectionId(model)?.providerId;
-      return (!owner || owner === providerId) && selectedContextModels.has(normalizeContextModel(model));
-    });
     const savedModels = settings.savedProviderModel as Record<string, unknown> | undefined;
     const model = savedModels?.[providerId];
     if (typeof model !== 'string') continue;
@@ -263,12 +254,6 @@ function pruneDeselectedProviderProjections(settings: Record<string, unknown>): 
       delete remaining[providerId];
       cleaned[key] = remaining;
     }
-  }
-  const limits = settings.customContextLimits;
-  if (limits && typeof limits === 'object' && !Array.isArray(limits)) {
-    const entries = Object.entries(limits);
-    const selected = entries.filter(([model]) => contextLimitMatchers.some(matches => matches(model)));
-    if (selected.length !== entries.length) cleaned.customContextLimits = Object.fromEntries(selected);
   }
   return cleaned;
 }
@@ -307,42 +292,6 @@ function isEnvironmentScope(value: unknown): value is EnvironmentScope {
   return value === 'shared' || (typeof value === 'string' && value.startsWith('provider:'));
 }
 
-function normalizeContextLimits(value: unknown): Record<string, number> | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined;
-  }
-
-  const result: Record<string, number> = {};
-  for (const [key, entry] of Object.entries(value)) {
-    if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) {
-      result[key] = entry;
-    }
-  }
-
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-function normalizeModelAliases(value: unknown): Record<string, string> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return {};
-  }
-
-  const result: Record<string, string> = {};
-  for (const [key, alias] of Object.entries(value)) {
-    if (typeof alias !== 'string') {
-      continue;
-    }
-
-    const modelId = key.trim();
-    const normalizedAlias = alias.trim();
-    if (modelId && normalizedAlias) {
-      result[modelId] = normalizedAlias;
-    }
-  }
-
-  return result;
-}
-
 function normalizeEnvSnippets(value: unknown): EnvSnippet[] {
   if (!Array.isArray(value)) {
     return [];
@@ -365,7 +314,7 @@ function normalizeEnvSnippets(value: unknown): EnvSnippet[] {
     }
 
     const modelAliases = 'modelAliases' in candidate
-      ? normalizeModelAliases(candidate.modelAliases)
+      ? decodeModelAliases(candidate.modelAliases)
       : undefined;
 
     snippets.push({
@@ -374,7 +323,6 @@ function normalizeEnvSnippets(value: unknown): EnvSnippet[] {
       description: candidate.description,
       envVars: candidate.envVars,
       scope: isEnvironmentScope(candidate.scope) ? candidate.scope : undefined,
-      contextLimits: normalizeContextLimits(candidate.contextLimits),
       modelAliases,
     });
   }
@@ -405,6 +353,15 @@ function normalizeStoredChatModelSelection(
   }
 
   return { providerId, model };
+}
+
+function normalizeStoredInlineEditModelSelection(
+  value: unknown,
+): StoredInlineEditModelSelection | null {
+  const selection = normalizeStoredChatModelSelection(value);
+  if (!selection) return null;
+  const reasoning = trimStoredString((value as Record<string, unknown>).reasoning);
+  return reasoning ? { ...selection, reasoning } : selection;
 }
 
 function migrateLegacyChatModelSelection(
@@ -465,6 +422,7 @@ export class ClaudianSettingsStorage {
     const chatViewPlacement = isChatViewPlacement(stored.chatViewPlacement)
       ? stored.chatViewPlacement
       : DEFAULT_CLAUDIAN_SETTINGS.chatViewPlacement;
+    const enableFlavorTexts = normalizeEnableFlavorTexts(stored.enableFlavorTexts);
     const enableZenMode = normalizeEnableZenMode(stored.enableZenMode);
     const zenModePosition = normalizeZenModePosition(stored.zenModePosition);
     const enableDualPane = normalizeEnableDualPane(stored.enableDualPane);
@@ -501,6 +459,7 @@ export class ClaudianSettingsStorage {
       hiddenCommands,
       providerConfigs,
       chatViewPlacement,
+      enableFlavorTexts,
       enableZenMode,
       zenModePosition,
       enableDualPane,
@@ -510,6 +469,7 @@ export class ClaudianSettingsStorage {
       sessionManagerOrganization,
       pinnedLinkedContentPaths,
       lastSelectedChatModel,
+      inlineEditModel: normalizeStoredInlineEditModelSelection(stored.inlineEditModel),
     };
 
     const merged = {
@@ -525,8 +485,7 @@ export class ClaudianSettingsStorage {
       ) || didNormalizeProviderSettings;
     }
     const pruned = pruneDeselectedProviderProjections(merged);
-    const didPruneDeselectedModels = pruned.savedProviderModel !== merged.savedProviderModel
-      || pruned.customContextLimits !== merged.customContextLimits;
+    const didPruneDeselectedModels = pruned.savedProviderModel !== merged.savedProviderModel;
     Object.assign(merged, pruned);
     const didNormalizeHostScopedProviderConfigs = hasHostScopedProviderConfigNormalization(
       providerConfigs,

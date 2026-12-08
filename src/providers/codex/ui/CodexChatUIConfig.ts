@@ -1,28 +1,22 @@
+import { t } from '@/i18n/i18n';
+
 import type { ProviderChatUIConfig } from '../../../core/providers/types';
 import { OPENAI_PROVIDER_ICON } from '../../../shared/icons';
 import { codexModelPolicy } from '../CodexModelPolicy';
+import { stripCodexFileCitations } from '../normalization/CodexFileCitation';
+import { getCodexPermissionModeOptions } from '../permissionModes';
 import { getCodexProviderSettings } from '../settings';
 
 export const codexChatUIConfig: ProviderChatUIConfig = {
   ...codexModelPolicy,
+  prepareAssistantMarkdown: stripCodexFileCitations,
   getPermissionModeOptions(settings = {}) {
     const readOnly = getCodexProviderSettings(settings).safeMode === 'read-only';
-    return [
-      {
-        value: 'auto-review', label: 'Approve for me',
-        description: 'Auto-review extra access.',
-      },
-      {
-        value: 'normal', label: 'Ask for approval',
-        description: readOnly
-          ? 'Ask before edits or internet.'
-          : 'Ask before extra access.',
-      },
-      {
-        value: 'yolo', label: 'Full access', bypassesApprovals: true,
-        description: 'Unrestricted files and internet.',
-      },
-    ];
+    return getCodexPermissionModeOptions().map(option => (
+      readOnly && option.value === 'normal'
+        ? { ...option, description: t('chat.permissionMode.codex.readOnlyDesc') }
+        : option
+    ));
   },
   getServiceTierToggle: settings => codexModelPolicy.getServiceTierPolicy?.(settings) ?? null,
   getProviderIcon() {

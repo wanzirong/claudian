@@ -16,7 +16,6 @@ interface TestProviderConfig {
 function createUIConfig(config: TestProviderConfig): ProviderChatUIConfig {
   return {
     getModelOptions: () => config.options.map(value => ({ label: value, value })),
-    getCustomModelIds: () => new Set(),
     getDefaultModel: () => config.defaultModel ?? null,
     ownsModel: model => config.options.includes(model),
     supportsReasoningEffort: () => false,
@@ -43,30 +42,30 @@ describe('conversation model resolution', () => {
       options: ['codex/gpt-5', 'codex/gpt-5-mini'],
     };
     providers.empty = { defaultModel: null, options: [] };
-    jest.spyOn(ProviderRegistry, 'getRegisteredProviderIds')
+    vi.spyOn(ProviderRegistry, 'getRegisteredProviderIds')
       .mockReturnValue(Object.keys(providers));
-    jest.spyOn(ProviderRegistry, 'getModelPolicy')
+    vi.spyOn(ProviderRegistry, 'getModelPolicy')
       .mockImplementation(providerId => createUIConfig(providers[providerId ?? 'claude']!));
-    jest.spyOn(ProviderRegistry, 'isEnabled')
+    vi.spyOn(ProviderRegistry, 'isEnabled')
       .mockImplementation((providerId, settings) => (
         ((settings.enabledProviders as string[] | undefined) ?? []).includes(providerId)
       ));
-    jest.spyOn(ProviderRegistry, 'getBlankTabProviderIds')
+    vi.spyOn(ProviderRegistry, 'getBlankTabProviderIds')
       .mockImplementation(settings => (
         ((settings.displayOrder as string[] | undefined) ?? [])
           .filter(providerId => ProviderRegistry.isEnabled(providerId, settings))
       ));
   });
 
-  it('preserves an unavailable last-selected model', () => {
+  it('moves a disabled last-selected model to its own provider\'s default', () => {
     expect(resolveNewConversationModel({
-      enabledProviders: ['claude', 'codex'], displayOrder: ['claude', 'codex'],
+      enabledProviders: ['codex', 'claude'], displayOrder: ['codex', 'claude'],
       lastSelectedChatModel: { providerId: 'claude', model: 'retired' },
-    })).toEqual({ providerId: 'claude', model: 'retired', source: 'last-selected' });
+    })).toEqual({ providerId: 'claude', model: 'opus', source: 'provider-default' });
   });
 
   afterEach(() => {
-    jest.restoreAllMocks();
+    vi.restoreAllMocks();
   });
 
   describe('resolveNewConversationModel', () => {
@@ -104,21 +103,21 @@ describe('conversation model resolution', () => {
       providers.claude.normalizations = undefined;
     });
 
-    it('preserves the unavailable last selected model', () => {
+    it('preserves the unavailable last selected model while its provider has no models', () => {
       const result = resolveNewConversationModel({
-        displayOrder: ['claude', 'codex'],
-        enabledProviders: ['claude', 'codex'],
-        lastSelectedChatModel: { providerId: 'codex', model: 'codex/retired' },
+        displayOrder: ['claude', 'empty'],
+        enabledProviders: ['claude', 'empty'],
+        lastSelectedChatModel: { providerId: 'empty', model: 'empty/retired' },
       });
 
       expect(result).toEqual({
-        model: 'codex/retired',
-        providerId: 'codex',
+        model: 'empty/retired',
+        providerId: 'empty',
         source: 'last-selected',
       });
     });
 
-    it('preserves the unavailable last selected model over variant defaults', () => {
+    it('replaces an unavailable last selected model with the provider default, not a variant fallback', () => {
       providers.codex.defaultModel = 'codex/gpt-ordered';
       providers.codex.options = ['codex/gpt-ordered', 'codex/gpt-native'];
       providers.codex.variantFallback = 'codex/gpt-native';
@@ -128,9 +127,9 @@ describe('conversation model resolution', () => {
         enabledProviders: ['codex'],
         lastSelectedChatModel: { providerId: 'codex', model: 'codex/retired' },
       })).toEqual({
-        model: 'codex/retired',
+        model: 'codex/gpt-ordered',
         providerId: 'codex',
-        source: 'last-selected',
+        source: 'provider-default',
       });
     });
 
@@ -190,7 +189,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'claude',
-        { selectedModel: 'haiku' } as any,
+        { selectedModel: 'haiku' },
       )).toEqual({
         model: 'haiku',
         shouldPersist: false,
@@ -207,7 +206,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'claude',
-        { selectedModel: 'opus' } as any,
+        { selectedModel: 'opus' },
       )).toEqual({
         model: 'claude-code/claude-opus-enterprise',
         shouldPersist: true,
@@ -222,7 +221,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'claude',
-        { usage: { model: 'retired-claude-model' } } as any,
+        { usage: { model: 'retired-claude-model' } },
       )).toEqual({
         model: 'opus',
         shouldPersist: true,
@@ -234,7 +233,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'claude',
-        { selectedModel: 'retired-claude-model' } as any,
+        { selectedModel: 'retired-claude-model' },
       )).toEqual({
         model: 'retired-claude-model',
         shouldPersist: false,
@@ -250,7 +249,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'codex',
-        { selectedModel: 'codex/retired' } as any,
+        { selectedModel: 'codex/retired' },
       )).toEqual({
         model: 'codex/retired',
         shouldPersist: false,
@@ -262,7 +261,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'empty',
-        { selectedModel: 'empty/historical' } as any,
+        { selectedModel: 'empty/historical' },
       )).toEqual({
         model: 'empty/historical',
         shouldPersist: false,
@@ -276,7 +275,7 @@ describe('conversation model resolution', () => {
       expect(resolveConversationModel(
         {},
         'claude',
-        { selectedModel: 'retired-claude-model' } as any,
+        { selectedModel: 'retired-claude-model' },
       )).toEqual({
         model: 'retired-claude-model',
         shouldPersist: false,

@@ -68,7 +68,7 @@ export type ACPNormalizedUpdate =
 export interface ACPToolCallSnapshot {
   input: Record<string, unknown>;
   name: string;
-  output: string;
+  output: string | undefined;
   rawInput?: unknown;
   rawOutput?: unknown;
   status?: ACPToolCallStatus | null;
@@ -80,9 +80,21 @@ type MessageRole = 'assistant' | 'thinking' | 'user';
 // Sentinel key for anonymous (messageId-less) streams so we only emit one start per role.
 const ANONYMOUS_MESSAGE_KEY = '\u0000anonymous';
 
+/** Whether an update is one of the ACP session update kinds this client understands. */
+export function isKnownACPSessionUpdate(update: unknown): boolean {
+  return isPlainObject(update) && typeof update.sessionUpdate === 'string' && KNOWN_SESSION_UPDATES.has(update.sessionUpdate);
+}
+
 export class ACPSessionUpdateNormalizer {
   private readonly seenMessages = new Map<MessageRole, Set<string>>();
   private readonly toolCalls = new Map<string, ACPToolCallSnapshot>();
+
+  get hasOpenTools(): boolean {
+    for (const tool of this.toolCalls.values()) {
+      if (tool.status !== 'completed' && tool.status !== 'failed') return true;
+    }
+    return false;
+  }
 
   reset(): void {
     this.seenMessages.clear();
@@ -90,14 +102,10 @@ export class ACPSessionUpdateNormalizer {
   }
 
   normalizeUnknown(update: unknown): ACPNormalizedUpdate {
-    if (
-      !isPlainObject(update)
-      || typeof update.sessionUpdate !== 'string'
-      || !KNOWN_SESSION_UPDATES.has(update.sessionUpdate)
-    ) {
+    if (!isKnownACPSessionUpdate(update)) {
       return { type: 'unknown', update };
     }
-    return this.normalize(update as unknown as ACPSessionUpdate);
+    return this.normalize(update as ACPSessionUpdate);
   }
 
   normalize(update: ACPSessionUpdate): ACPNormalizedUpdate {
@@ -190,7 +198,7 @@ export class ACPSessionUpdateNormalizer {
 
     if (toolState.status === 'completed' || toolState.status === 'failed') {
       streamChunks.push({
-        content: toolState.output || defaultToolResultText(toolState.status),
+        content: toolState.output ?? defaultToolResultText(toolState.status),
         id: toolCall.toolCallId,
         isError: toolState.status === 'failed',
         ...(toolState.resultDetails ? { resultDetails: toolState.resultDetails } : {}),
@@ -207,7 +215,7 @@ export class ACPSessionUpdateNormalizer {
     const current = this.toolCalls.get(toolCallUpdate.toolCallId) ?? {
       input: {},
       name: 'tool',
-      output: '',
+      output: undefined,
       status: null,
     };
 
@@ -217,11 +225,11 @@ export class ACPSessionUpdateNormalizer {
       current.name = normalizeToolName(undefined, toolCallUpdate.kind);
     }
 
-    if (toolCallUpdate.rawInput !== undefined) {
+    if (toolCallUpdate.rawInput != null) {
       current.input = normalizeToolInput(toolCallUpdate.rawInput);
       current.rawInput = toolCallUpdate.rawInput;
     }
-    if (toolCallUpdate.rawOutput !== undefined) {
+    if (toolCallUpdate.rawOutput != null) {
       current.rawOutput = toolCallUpdate.rawOutput;
     }
     const resultDetails = extractACPDiffResultDetails(toolCallUpdate.content);
@@ -229,14 +237,15 @@ export class ACPSessionUpdateNormalizer {
       current.resultDetails = mergeToolResultDetails(current.resultDetails, resultDetails);
     }
 
-    const nextOutput = renderToolPayload(toolCallUpdate.content ?? undefined, toolCallUpdate.rawOutput)
-      || current.output;
+    const nextOutput = renderToolPayload(toolCallUpdate.content ?? undefined, toolCallUpdate.rawOutput ?? undefined)
+      ?? current.output;
     const streamChunks: StreamChunk[] = [];
 
     // Emit only the delta so the UI can append incrementally without re-rendering prior output.
-    if (nextOutput.length > current.output.length && nextOutput.startsWith(current.output)) {
+    const previousOutput = current.output ?? '';
+    if (nextOutput && nextOutput.length > previousOutput.length && nextOutput.startsWith(previousOutput)) {
       streamChunks.push({
-        content: nextOutput.slice(current.output.length),
+        content: nextOutput.slice(previousOutput.length),
         id: toolCallUpdate.toolCallId,
         type: 'tool_output',
       });
@@ -249,7 +258,7 @@ export class ACPSessionUpdateNormalizer {
 
     if (current.status === 'completed' || current.status === 'failed') {
       streamChunks.push({
-        content: current.output || defaultToolResultText(current.status),
+        content: current.output ?? defaultToolResultText(current.status),
         id: toolCallUpdate.toolCallId,
         isError: current.status === 'failed',
         ...(current.resultDetails ? { resultDetails: current.resultDetails } : {}),
@@ -333,15 +342,15 @@ function normalizeToolInput(rawInput: unknown): Record<string, unknown> {
 function renderToolPayload(
   content: ACPToolCallContent[] | null | undefined,
   rawOutput: unknown,
-): string {
-  if (Array.isArray(content) && content.length > 0) {
+): string | undefined {
+  if (Array.isArray(content)) {
     return content
       .map(renderToolCallContent)
       .filter(text => text.length > 0)
       .join('\n\n');
   }
 
-  return rawOutput === undefined ? '' : formatUnknownValue(rawOutput);
+  return rawOutput === undefined ? undefined : formatUnknownValue(rawOutput);
 }
 
 function renderToolCallContent(content: ACPToolCallContent): string {

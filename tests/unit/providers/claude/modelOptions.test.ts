@@ -1,6 +1,7 @@
-import { findClaudeModelOption, getClaudeModelOptions } from '@/providers/claude/modelOptions';
+import { findClaudeModelOption, getClaudeModelOptions, getClaudeVisibleModelIds } from '@/providers/claude/modelOptions';
+import { getClaudeModelSource } from '@/providers/claude/settings';
 
-const settings = (config: Record<string, unknown>) => ({ providerConfigs: { claude: config } });
+const settings = (config: Record<string, unknown>) => getClaudeModelSource({ providerConfigs: { claude: config } });
 
 describe('Claude SDK model catalog', () => {
   it.each([
@@ -61,6 +62,19 @@ describe('Claude SDK model catalog', () => {
     }))).toEqual([]);
   });
 
+  it('never seeds an unset enabled list from model environment keys', () => {
+    const source = settings({
+      discoveredModels: [
+        { value: 'env-model', label: 'Env', description: '' },
+        { value: 'sonnet', label: 'Sonnet', description: '' },
+      ],
+      environmentVariables: 'ANTHROPIC_MODEL=env-model\nANTHROPIC_DEFAULT_SONNET_MODEL=env-model',
+      visibleModels: null,
+    });
+    expect(getClaudeVisibleModelIds(source)).toEqual(getClaudeVisibleModelIds(settings({ visibleModels: null })));
+    expect(getClaudeVisibleModelIds(source)).not.toContain('env-model');
+  });
+
   it('omits the SDK default while preserving custom models and distinct variants', () => {
     expect(getClaudeModelOptions(settings({
       discoveredModels: [
@@ -82,4 +96,10 @@ describe('Claude SDK model catalog', () => {
       visibleModels: [],
     }))).toEqual([]);
   });
+});
+
+it.each(['constructor', 'toString', '__proto__'])('keeps the native label when %s has no own alias', id => {
+  expect(getClaudeModelOptions(settings({
+    discoveredModels: [{ value: id, label: 'Gateway model', description: '' }], visibleModels: [id],
+  }))).toEqual([expect.objectContaining({ label: 'Gateway model' })]);
 });

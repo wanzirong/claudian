@@ -1,98 +1,48 @@
 import { getInstallationKey } from '@/core/device/InstallationKey';
 import { parseEnvironmentVariables } from '@/core/process/env';
+import { resolveExecutionTarget } from '@/core/process/execution-target/ExecutionTargetResolver';
 
 import {
-  type CLIPathFingerprintInputs,
   createCLIPathFingerprintInputs,
   hasCLIPathFingerprintInputs,
 } from '../../../core/providers/cli/CLIPathFingerprintInputs';
 import { getRuntimeEnvironmentText } from '../../../core/providers/providerEnvironment';
-import { createRuntimeInputFingerprint } from '../../../core/providers/settings/RuntimeInputFingerprint';
-import type { ProviderSettingsReconciler } from '../../../core/providers/types';
-import type { Conversation } from '../../../core/types';
+import { createEnvironmentRuntimeInputFingerprint } from '../../../core/providers/settings/RuntimeInputFingerprint';
+import type { ProviderEnvironmentReconciliation, ProviderSettingsReconciler, ProviderSettingsReconciliationContext } from '../../../core/providers/types';
 import {
   getOpencodeProviderSettings,
   updateOpencodeProviderSettings
 } from '../settings';
-import { getOpencodeState } from '../types';
-
-const OPENCODE_ENV_HASH_KEYS = [
-  'OPENCODE_CONFIG',
-  'OPENCODE_DB',
-  'OPENCODE_DISABLE_PROJECT_CONFIG',
-  'XDG_DATA_HOME',
-  'PATH',
-] as const;
-
-function computeOpencodeRuntimeFingerprint(
-  environmentText: string,
-  cliPathInputs: CLIPathFingerprintInputs,
-): string {
-  return createRuntimeInputFingerprint({
-    additionalInputs: cliPathInputs,
-    environmentKeys: OPENCODE_ENV_HASH_KEYS,
-    environmentText,
-  });
-}
-
-function invalidateOpencodeConversationSessions(conversations: Conversation[]): Conversation[] {
-  const invalidatedConversations: Conversation[] = [];
-  for (const conversation of conversations) {
-    if (conversation.providerId !== 'opencode') {
-      continue;
-    }
-
-    const state = getOpencodeState(conversation.providerState);
-    // V2 resumes against its captured database, including while the old launch drains.
-    if (state.nativeVersion === 2 && state.databasePath && state.databasePath !== ':memory:') {
-      continue;
-    }
-    if (!conversation.sessionId && !state.databasePath) {
-      continue;
-    }
-
-    conversation.sessionId = null;
-    conversation.providerState = undefined;
-    invalidatedConversations.push(conversation);
-  }
-  return invalidatedConversations;
-}
 
 export const opencodeSettingsReconciler = {
 
-  invalidateConversationSessions: invalidateOpencodeConversationSessions,
-
-  reconcileModelWithEnvironment(
-    settings: Record<string, unknown>,
-    conversations: Conversation[],
-  ): { changed: boolean; invalidatedConversations: Conversation[] } {
+  reconcileModelWithEnvironment(settings: Record<string, unknown>, context?: ProviderSettingsReconciliationContext): ProviderEnvironmentReconciliation {
     const envText = getRuntimeEnvironmentText(settings, 'opencode');
     const opencodeSettings = getOpencodeProviderSettings(settings);
     const cliPathInputs = createCLIPathFingerprintInputs(
       opencodeSettings.cliPathsByHost[getInstallationKey()],
       opencodeSettings.cliPath,
     );
-    const currentHash = computeOpencodeRuntimeFingerprint(envText, cliPathInputs);
+    const target = resolveExecutionTarget({
+      settings: opencodeSettings, hostVaultPath: context?.vaultPath, resolveDefaultWSLDistro: context?.resolveDefaultWSLDistro,
+    });
     const savedHash = opencodeSettings.environmentHash;
-
-    const environment = parseEnvironmentVariables(envText);
-    const hasFingerprintInputs = Boolean(
-      hasCLIPathFingerprintInputs(cliPathInputs)
-      || OPENCODE_ENV_HASH_KEYS.some(
-        key => Object.prototype.hasOwnProperty.call(environment, key),
-      )
-    );
+    const hasFingerprintInputs = target.method === 'wsl'
+      || hasCLIPathFingerprintInputs(cliPathInputs)
+      || Object.keys(parseEnvironmentVariables(envText)).length > 0;
     if (!savedHash && !hasFingerprintInputs) {
-      return { changed: false, invalidatedConversations: [] };
+      return { changed: false };
     }
+    const currentHash = createEnvironmentRuntimeInputFingerprint(envText, {
+      ...cliPathInputs,
+      target: JSON.stringify(target),
+    });
     if (currentHash === savedHash) {
-      return { changed: false, invalidatedConversations: [] };
+      return { changed: false };
     }
-
-    const invalidatedConversations = invalidateOpencodeConversationSessions(conversations);
 
     updateOpencodeProviderSettings(settings, { environmentHash: currentHash });
-    return { changed: true, invalidatedConversations };
+    return { changed: true };
   },
 
 } satisfies ProviderSettingsReconciler;

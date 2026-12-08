@@ -1,38 +1,58 @@
+import { setIcon } from 'obsidian';
+
 import type { AskUserAnswers, AskUserQuestionItem, AskUserQuestionOption } from '@/core/types/tools';
+import { askOptionValue, parseAskUserQuestions } from '@/features/chat/interactions/askUserQuestions';
+import { QuestionInteractionState } from '@/features/chat/interactions/QuestionInteractionState';
+import { t } from '@/i18n/i18n';
 
 const CHECK_GLYPH = '\u2713';
+/** `focusedItemIndex` value while no item is active; arrow keys then start at the first item. */
+const NO_FOCUSED_ITEM = -1;
+let optionDescriptionSequence = 0;
 
 export type QuestionAnswerHandler = (answers: AskUserAnswers) => Promise<void>;
 
+/** Display parts of one picker row; the option's label remains its accessible name. */
+export interface InlineActionRow {
+  readonly icon: string;
+  readonly subject: string;
+  readonly location?: string;
+}
+
+/** Single-choice action list: icon title with a close button, icon rows, and key hints. */
+export interface InlineActionPicker {
+  readonly icon: string;
+  rowFor(value: string): InlineActionRow | undefined;
+  readonly chooseHint: string;
+}
+
 export interface InlineAskQuestionConfig {
+  state?: QuestionInteractionState;
   onSubmit?: QuestionAnswerHandler;
   title?: string;
   headerEl?: HTMLElement;
   showCustomInput?: boolean;
   immediateSelect?: boolean;
+  actionPicker?: InlineActionPicker;
 }
 
 export class InlineAskUserQuestion {
-  private containerEl: HTMLElement;
+  private containerEl: HTMLElement | null;
+  private readonly state: QuestionInteractionState;
   private input: Record<string, unknown>;
   private resolveCallback: (result: Record<string, string | string[]> | null) => void;
-  private resolved = false;
-  private submitting = false;
-  private submissionError = '';
   private signal?: AbortSignal;
-  private config: Required<Omit<InlineAskQuestionConfig, 'headerEl' | 'onSubmit'>> & Pick<InlineAskQuestionConfig, 'headerEl' | 'onSubmit'>;
+  private config: Required<Omit<InlineAskQuestionConfig, 'actionPicker' | 'headerEl' | 'onSubmit' | 'state'>>
+    & Pick<InlineAskQuestionConfig, 'actionPicker' | 'headerEl' | 'onSubmit'>;
 
   private questions: AskUserQuestionItem[] = [];
-  private answers = new Map<number, Set<string>>();
-  private customInputs = new Map<number, string>();
 
-  private activeTabIndex = 0;
   private focusedItemIndex = 0;
   private isInputFocused = false;
 
-  private rootEl!: HTMLElement;
-  private tabBar!: HTMLElement;
-  private contentArea!: HTMLElement;
+  private rootEl: HTMLElement | null = null;
+  private tabBar: HTMLElement | null = null;
+  private contentArea: HTMLElement | null = null;
   private tabElements: HTMLElement[] = [];
   private currentItems: HTMLElement[] = [];
   private boundKeyDown: (e: KeyboardEvent) => void;
@@ -46,13 +66,15 @@ export class InlineAskUserQuestion {
     config?: InlineAskQuestionConfig,
   ) {
     this.containerEl = containerEl;
+    this.state = config?.state ?? new QuestionInteractionState();
     this.input = input;
     this.resolveCallback = resolve;
     this.signal = signal;
     this.config = {
       onSubmit: config?.onSubmit,
-      title: config?.title ?? 'Question',
+      title: config?.title ?? t('chat.questions.title'),
       headerEl: config?.headerEl,
+      actionPicker: config?.actionPicker,
       showCustomInput: config?.showCustomInput ?? true,
       immediateSelect: config?.immediateSelect ?? false,
     };
@@ -60,16 +82,31 @@ export class InlineAskUserQuestion {
   }
 
   render(): void {
+    if (!this.containerEl || this.state.resolved) return;
     this.rootEl = this.containerEl.createDiv({ cls: 'claudian-ask-question-inline', attr: { role: 'region', 'aria-label': this.config.title } });
 
     const titleEl = this.rootEl.createDiv({ cls: 'claudian-ask-inline-title' });
-    titleEl.setText(this.config.title);
+    const picker = this.config.actionPicker;
+    if (picker) {
+      this.rootEl.addClass('claudian-ask-question-inline--picker');
+      setIcon(titleEl.createSpan({ cls: 'claudian-ask-picker-icon', attr: { 'aria-hidden': 'true' } }), picker.icon);
+      const headingEl = titleEl.createDiv({ cls: 'claudian-ask-picker-heading' });
+      headingEl.createDiv({ cls: 'claudian-ask-picker-title', text: this.config.title });
+      // The single question is the picker's subtitle, shown beside the icon rather than above the list.
+      const question = parseAskUserQuestions(this.input)[0]?.question;
+      if (question) headingEl.createDiv({ cls: 'claudian-ask-picker-subtitle', text: question });
+      const closeEl = titleEl.createEl('button', { cls: 'claudian-ask-picker-close', attr: { type: 'button', 'aria-label': t('common.cancel') } });
+      setIcon(closeEl, 'x');
+      closeEl.addEventListener('click', () => this.#handleResolve(null));
+    } else {
+      titleEl.setText(this.config.title);
+    }
 
     if (this.config.headerEl) {
       this.rootEl.appendChild(this.config.headerEl);
     }
 
-    this.questions = this.parseQuestions();
+    this.questions = parseAskUserQuestions(this.input);
 
     if (this.questions.length === 0) {
       this.#handleResolve(null);
@@ -79,10 +116,13 @@ export class InlineAskUserQuestion {
     if (this.config.immediateSelect && this.questions.length !== 1) {
       this.config.immediateSelect = false;
     }
+    // Immediate-select (approval) options keep the provider's native order, often allow-first, so
+    // nothing is active until the user picks one; a stray Enter after the panel takes focus does nothing.
+    if (this.config.immediateSelect) this.focusedItemIndex = NO_FOCUSED_ITEM;
 
     for (let i = 0; i < this.questions.length; i++) {
-      this.answers.set(i, new Set());
-      this.customInputs.set(i, '');
+      if (!this.state.answers.has(i)) this.state.answers.set(i, new Set());
+      if (!this.state.customInputs.has(i)) this.state.customInputs.set(i, '');
     }
 
     if (!this.config.immediateSelect) {
@@ -91,14 +131,15 @@ export class InlineAskUserQuestion {
     }
     this.contentArea = this.rootEl.createDiv({ cls: 'claudian-ask-content' });
     this.#renderTabContent();
+    if (picker) this.#renderKeyHints(picker);
 
     this.rootEl.setAttribute('tabindex', '0');
     this.rootEl.addEventListener('keydown', this.boundKeyDown);
 
     // Defer focus to after the element is in the DOM and laid out
     window.requestAnimationFrame(() => {
-      if (this.resolved || this.rootEl.hidden) return;
-      this.rootEl.focus();
+      if (this.state.resolved || !this.rootEl || this.rootEl.hidden) return;
+      this.rootEl?.focus();
       this.rootEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     });
 
@@ -109,142 +150,87 @@ export class InlineAskUserQuestion {
   }
 
   setVisible(visible: boolean): void {
-    this.rootEl.hidden = !visible;
+    if (this.rootEl) this.rootEl.hidden = !visible;
+  }
+
+  /** Drops only this view. The request, drafts and submission continue in session state. */
+  disposePresentation(): void {
+    this.rootEl?.removeEventListener('keydown', this.boundKeyDown);
+    if (this.signal && this.abortHandler) this.signal.removeEventListener('abort', this.abortHandler);
+    this.abortHandler = null;
+    this.rootEl?.remove();
+    this.rootEl = null;
+    this.tabBar = null;
+    this.contentArea = null;
+    this.containerEl = null;
+    this.tabElements = [];
+    this.currentItems = [];
+  }
+
+  refresh(): void {
+    if (!this.rootEl || this.state.resolved) return;
+    this.rootEl.setAttribute('aria-busy', String(this.state.submitting));
+    this.#renderTabBar();
+    this.#renderTabContent();
   }
 
   destroy(): void {
     this.#handleResolve(null);
   }
 
-  private parseQuestions(): AskUserQuestionItem[] {
-    const raw = this.input.questions;
-    if (!Array.isArray(raw)) return [];
-
-    return (raw as unknown[])
-      .filter(
-        (q): q is {
-          question: string;
-          header?: string;
-          options?: unknown[] | null;
-          multiSelect?: boolean;
-          isOther?: boolean;
-          isSecret?: boolean;
-          id?: string;
-        } => {
-          if (!q || typeof q !== 'object' || Array.isArray(q)) {
-            return false;
-          }
-          const record = q as Record<string, unknown>;
-          return typeof record.question === 'string'
-            && ((Array.isArray(record.options) && record.options.length > 0) || record.isOther === true);
-        },
-      )
-      .map((q, idx) => ({
-        question: q.question,
-        id: typeof (q as Record<string, unknown>).id === 'string' ? (q as Record<string, unknown>).id as string : undefined,
-        header: typeof q.header === 'string' ? q.header.slice(0, 12) : `Q${idx + 1}`,
-        options: this.#deduplicateOptions((q.options ?? []).map((o) => this.#coerceOption(o))),
-        multiSelect: q.multiSelect === true,
-        isOther: q.isOther === true,
-        isSecret: q.isSecret === true,
-      }));
-  }
-
-  #coerceOption(opt: unknown): AskUserQuestionOption {
-    if (typeof opt === 'object' && opt !== null) {
-      const obj = opt as Record<string, unknown>;
-      const label = this.#extractLabel(obj);
-      const description = typeof obj.description === 'string' ? obj.description : '';
-      const value = this.#extractValue(obj, label);
-      return { label, description, ...(value !== label ? { value } : {}) };
-    }
-    return { label: this.#stringifyOptionValue(opt), description: '' };
-  }
-
-  #deduplicateOptions(options: AskUserQuestionOption[]): AskUserQuestionOption[] {
-    const seen = new Set<string>();
-    return options.filter((o) => {
-      const value = this.#getOptionValue(o);
-      if (seen.has(value)) return false;
-      seen.add(value);
-      return true;
-    });
-  }
-
-  #extractLabel(obj: Record<string, unknown>): string {
-    if (typeof obj.label === 'string') return obj.label;
-    if (typeof obj.value === 'string') return obj.value;
-    if (typeof obj.text === 'string') return obj.text;
-    if (typeof obj.name === 'string') return obj.name;
-    return 'Option';
-  }
-
-  #stringifyOptionValue(value: unknown): string {
-    if (typeof value === 'string') return value;
-    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-      return `${value}`;
-    }
-    return 'Option';
-  }
-
-  #extractValue(obj: Record<string, unknown>, fallback: string): string {
-    if (typeof obj.value === 'string') return obj.value;
-    if (typeof obj.id === 'string') return obj.id;
-    return fallback;
-  }
-
   #renderTabBar(): void {
+    if (!this.tabBar) return;
     this.tabBar.empty();
     this.tabElements = [];
 
     for (let idx = 0; idx < this.questions.length; idx++) {
       const answered = this.#isQuestionAnswered(idx);
       const tab = this.tabBar.createEl('button', { cls: 'claudian-ask-tab', attr: { type: 'button', 'aria-label': this.questions[idx].header ?? `Q${idx + 1}` } });
-      tab.disabled = this.submitting;
+      tab.disabled = this.state.submitting;
       tab.createSpan({ text: answered ? CHECK_GLYPH : '', cls: 'claudian-ask-tab-step', attr: { 'aria-hidden': 'true' } });
       tab.createSpan({ text: this.questions[idx].header, cls: 'claudian-ask-tab-label' });
-      tab.setAttribute('title', this.questions[idx].question);
 
-      if (idx === this.activeTabIndex) tab.addClass('is-active');
+      if (idx === this.state.activeTabIndex) tab.addClass('is-active');
       if (answered) tab.addClass('is-answered');
       tab.addEventListener('click', () => this.#switchTab(idx));
       this.tabElements.push(tab);
     }
 
     const allAnswered = this.questions.every((_, i) => this.#isQuestionAnswered(i));
-    const submitTab = this.tabBar.createEl('button', { cls: 'claudian-ask-tab claudian-ask-tab--submit', attr: { type: 'button', 'aria-label': 'Submit' } });
-    submitTab.disabled = this.submitting;
-    submitTab.createSpan({ text: 'Submit', cls: 'claudian-ask-tab-label' });
+    const submitTab = this.tabBar.createEl('button', { cls: 'claudian-ask-tab claudian-ask-tab--submit', attr: { type: 'button', 'aria-label': t('chat.questions.submit') } });
+    submitTab.disabled = this.state.submitting;
+    submitTab.createSpan({ text: t('chat.questions.submit'), cls: 'claudian-ask-tab-label' });
     if (allAnswered) submitTab.addClass('is-ready');
-    if (this.activeTabIndex === this.questions.length) submitTab.addClass('is-active');
+    if (this.state.activeTabIndex === this.questions.length) submitTab.addClass('is-active');
     submitTab.addEventListener('click', () => this.#switchTab(this.questions.length));
     this.tabElements.push(submitTab);
   }
 
   #isQuestionAnswered(idx: number): boolean {
-    return this.answers.get(idx)!.size > 0 || this.customInputs.get(idx)!.trim().length > 0;
+    return this.state.answers.get(idx)!.size > 0 || this.state.customInputs.get(idx)!.trim().length > 0;
   }
 
   #switchTab(index: number): void {
-    if (this.submitting || this.resolved) return;
+    if (!this.state.acceptsAnswer) return;
     const clamped = Math.max(0, Math.min(index, this.questions.length));
-    if (clamped === this.activeTabIndex) return;
-    this.activeTabIndex = clamped;
+    if (clamped === this.state.activeTabIndex) return;
+    this.state.activeTabIndex = clamped;
     this.focusedItemIndex = 0;
     this.isInputFocused = false;
     if (!this.config.immediateSelect) {
       this.#renderTabBar();
     }
     this.#renderTabContent();
-    this.rootEl.focus();
+    this.rootEl?.focus();
   }
 
   #renderTabContent(): void {
+    if (!this.contentArea) return;
     this.contentArea.empty();
     this.currentItems = [];
 
-    if (this.activeTabIndex < this.questions.length) {
-      this.#renderQuestionTab(this.activeTabIndex);
+    if (this.state.activeTabIndex < this.questions.length) {
+      this.#renderQuestionTab(this.state.activeTabIndex);
     } else {
       this.#renderSubmitTab();
     }
@@ -257,35 +243,50 @@ export class InlineAskUserQuestion {
   }
 
   #renderQuestionTab(idx: number): void {
+    if (!this.contentArea) return;
     const q = this.questions[idx];
     const isMulti = q.multiSelect;
-    const selected = this.answers.get(idx)!;
+    const selected = this.state.answers.get(idx)!;
 
-    this.contentArea.createDiv({
-      text: q.question,
-      cls: 'claudian-ask-question-text',
-    });
+    if (!this.config.actionPicker) {
+      this.contentArea.createDiv({
+        text: q.question,
+        cls: 'claudian-ask-question-text',
+      });
+    }
 
     const listEl = this.contentArea.createDiv({ cls: 'claudian-ask-list' });
 
     for (let optIdx = 0; optIdx < q.options.length; optIdx++) {
       const option = q.options[optIdx];
       const isFocused = optIdx === this.focusedItemIndex;
-      const optionValue = this.#getOptionValue(option);
+      const optionValue = askOptionValue(option);
       const isSelected = selected.has(optionValue);
 
       const row = listEl.createEl('button', { cls: 'claudian-ask-item', attr: { type: 'button', 'aria-label': option.label, 'aria-pressed': String(isSelected) } });
       if (isFocused) row.addClass('is-focused');
       if (isSelected) row.addClass('is-selected');
 
-      this.#renderIndicator(row, isMulti, isSelected);
+      const actionRow = this.config.actionPicker?.rowFor(optionValue);
+      if (this.config.actionPicker) {
+        setIcon(row.createSpan({ cls: 'claudian-ask-action-icon', attr: { 'aria-hidden': 'true' } }), actionRow?.icon ?? 'circle');
+      } else {
+        this.#renderIndicator(row, isMulti, isSelected);
+      }
 
       const labelBlock = row.createSpan({ cls: 'claudian-ask-item-content' });
       const labelRow = labelBlock.createSpan({ cls: 'claudian-ask-label-row' });
-      labelRow.createSpan({ text: option.label, cls: 'claudian-ask-item-label' });
+      labelRow.createSpan({ text: actionRow?.subject ?? option.label, cls: 'claudian-ask-item-label' });
+      if (actionRow?.location) {
+        // Keeps the path's tail visible when it is cut: the outer span ellipsizes from the start.
+        labelRow.createSpan({ cls: 'claudian-ask-action-location', text: actionRow.location });
+      }
 
       if (option.description) {
-        labelBlock.createSpan({ text: option.description, cls: 'claudian-ask-item-desc' });
+        // The label replaces the button's content as its name, so the description must be linked to be announced.
+        const descriptionId = `claudian-ask-item-desc-${++optionDescriptionSequence}`;
+        labelBlock.createSpan({ text: option.description, cls: 'claudian-ask-item-desc', attr: { id: descriptionId } });
+        row.setAttribute('aria-describedby', descriptionId);
       }
 
       row.addEventListener('click', () => {
@@ -300,7 +301,7 @@ export class InlineAskUserQuestion {
     if (this.#canShowCustomInputForQuestion(q)) {
       const customIdx = q.options.length;
       const customFocused = customIdx === this.focusedItemIndex;
-      const customText = this.customInputs.get(idx) ?? '';
+      const customText = this.state.customInputs.get(idx) ?? '';
       const hasCustomText = customText.trim().length > 0;
 
       const customRow = listEl.createDiv({ cls: 'claudian-ask-item claudian-ask-custom-item' });
@@ -313,12 +314,13 @@ export class InlineAskUserQuestion {
         cls: 'claudian-ask-custom-text',
         value: customText,
       });
+      inputEl.value = customText;
       inputEl.setAttribute('type', q.isSecret ? 'password' : 'text');
       inputEl.setAttribute('aria-label', q.question);
-      inputEl.setAttribute('placeholder', q.isSecret ? 'Enter secret\u2026' : 'Type your own answer\u2026');
+      inputEl.setAttribute('placeholder', q.isSecret ? t('chat.questions.secret') : t('chat.questions.customAnswer'));
 
       inputEl.addEventListener('input', () => {
-        this.customInputs.set(idx, inputEl.value);
+        this.state.customInputs.set(idx, inputEl.value);
         const hasText = inputEl.value.trim().length > 0;
         customRow.toggleClass('is-selected', hasText);
         this.#setIndicator(customRow, isMulti, hasText);
@@ -346,8 +348,9 @@ export class InlineAskUserQuestion {
   }
 
   #renderSubmitTab(): void {
+    if (!this.contentArea) return;
     this.contentArea.createDiv({
-      text: 'Review your answers',
+      text: t('chat.questions.review'),
       cls: 'claudian-ask-review-title',
     });
 
@@ -357,30 +360,30 @@ export class InlineAskUserQuestion {
       const q = this.questions[idx];
       const answerText = this.#getAnswerText(idx);
 
-      const pairEl = reviewEl.createEl('button', { cls: 'claudian-ask-review-pair', attr: { type: 'button', 'aria-label': `Edit answer to ${q.question}` } });
-      pairEl.disabled = this.submitting;
+      const pairEl = reviewEl.createEl('button', { cls: 'claudian-ask-review-pair', attr: { type: 'button', 'aria-label': t('chat.questions.editAnswer', { question: q.question }) } });
+      pairEl.disabled = this.state.submitting;
       const bodyEl = pairEl.createSpan({ cls: 'claudian-ask-review-body' });
       bodyEl.createSpan({ text: q.question, cls: 'claudian-ask-review-q-text' });
       bodyEl.createSpan({
-        text: answerText || 'Not answered',
+        text: answerText || t('chat.questions.notAnswered'),
         cls: answerText ? 'claudian-ask-review-a-text' : 'claudian-ask-review-empty',
       });
       pairEl.addEventListener('click', () => this.#switchTab(idx));
     }
 
     this.contentArea.createDiv({
-      text: 'Ready to submit your answers?',
+      text: t('chat.questions.ready'),
       cls: 'claudian-ask-review-prompt',
     });
 
     const actionsEl = this.contentArea.createDiv({ cls: 'claudian-ask-actions' });
     const allAnswered = this.questions.every((_, i) => this.#isQuestionAnswered(i));
 
-    const submitRow = actionsEl.createEl('button', { cls: 'claudian-ask-item claudian-ask-action claudian-ask-action--primary', attr: { type: 'button', 'aria-label': this.submitting ? 'Sending...' : 'Submit answers' } });
-    submitRow.disabled = this.submitting || !allAnswered;
+    const submitRow = actionsEl.createEl('button', { cls: 'claudian-ask-item claudian-ask-action claudian-ask-action--primary', attr: { type: 'button', 'aria-label': this.state.submitting ? t('chat.questions.sending') : t('chat.questions.submitAnswers') } });
+    submitRow.disabled = this.state.submitting || !allAnswered;
     if (this.focusedItemIndex === 0) submitRow.addClass('is-focused');
     if (!allAnswered) submitRow.addClass('is-disabled');
-    submitRow.createSpan({ text: this.submitting ? 'Sending...' : 'Submit answers', cls: 'claudian-ask-item-label' });
+    submitRow.createSpan({ text: this.state.submitting ? t('chat.questions.sending') : t('chat.questions.submitAnswers'), cls: 'claudian-ask-item-label' });
     submitRow.addEventListener('click', () => {
       this.focusedItemIndex = 0;
       this.#updateFocusIndicator();
@@ -388,24 +391,26 @@ export class InlineAskUserQuestion {
     });
     this.currentItems.push(submitRow);
 
-    const cancelRow = actionsEl.createEl('button', { cls: 'claudian-ask-item claudian-ask-action', attr: { type: 'button', 'aria-label': 'Cancel' } });
-    cancelRow.disabled = this.submitting;
+    const cancelRow = actionsEl.createEl('button', { cls: 'claudian-ask-item claudian-ask-action', attr: { type: 'button', 'aria-label': t('common.cancel') } });
+    cancelRow.disabled = this.state.submitting;
     if (this.focusedItemIndex === 1) cancelRow.addClass('is-focused');
-    cancelRow.createSpan({ text: 'Cancel', cls: 'claudian-ask-item-label' });
+    cancelRow.createSpan({ text: t('common.cancel'), cls: 'claudian-ask-item-label' });
     cancelRow.addEventListener('click', () => {
-      if (this.submitting) return;
+      if (this.state.submitting) return;
       this.focusedItemIndex = 1;
       this.#handleResolve(null);
     });
     this.currentItems.push(cancelRow);
-    if (this.submissionError) {
-      this.contentArea.createDiv({ text: this.submissionError, cls: 'claudian-ask-error', attr: { role: 'alert' } });
+    const { phase } = this.state;
+    if (phase.kind === 'failed') {
+      this.contentArea.createDiv({ text: phase.error, cls: 'claudian-ask-error', attr: { role: 'alert' } });
     }
   }
 
   #getAnswerText(idx: number): string {
+    if (this.questions[idx].isSecret && this.#isQuestionAnswered(idx)) return '••••••••';
     const selected = this.#getSelectedLabels(idx);
-    const custom = this.customInputs.get(idx)!;
+    const custom = this.state.customInputs.get(idx)!;
     const parts: string[] = [];
     if (selected.length > 0) parts.push(selected.join(', '));
     if (custom.trim()) parts.push(custom.trim());
@@ -413,11 +418,11 @@ export class InlineAskUserQuestion {
   }
 
   private selectOption(qIdx: number, option: AskUserQuestionOption): void {
-    if (this.submitting || this.resolved) return;
+    if (!this.state.acceptsAnswer) return;
     const q = this.questions[qIdx];
-    const selected = this.answers.get(qIdx)!;
+    const selected = this.state.answers.get(qIdx)!;
     const isMulti = q.multiSelect;
-    const optionValue = this.#getOptionValue(option);
+    const optionValue = askOptionValue(option);
 
     if (isMulti) {
       if (selected.has(optionValue)) {
@@ -428,7 +433,7 @@ export class InlineAskUserQuestion {
     } else {
       selected.clear();
       selected.add(optionValue);
-      this.customInputs.set(qIdx, '');
+      this.state.customInputs.set(qIdx, '');
     }
 
     this.#updateOptionVisuals(qIdx);
@@ -436,7 +441,7 @@ export class InlineAskUserQuestion {
     if (this.config.immediateSelect) {
       const key = q.id ?? q.question;
       const result: Record<string, string> = {};
-      result[key] = optionValue;
+      Object.defineProperty(result, key, { value: optionValue, enumerable: true, writable: true, configurable: true });
       this.#handleResolve(result);
       return;
     }
@@ -444,7 +449,17 @@ export class InlineAskUserQuestion {
     this.#updateTabIndicators();
 
     if (!isMulti) {
-      this.#switchTab(this.activeTabIndex + 1);
+      this.#switchTab(this.state.activeTabIndex + 1);
+    }
+  }
+
+  /** Static hints; the rows and close button are the accessible controls. */
+  #renderKeyHints(picker: InlineActionPicker): void {
+    const footerEl = this.rootEl!.createDiv({ cls: 'claudian-ask-picker-hints', attr: { 'aria-hidden': 'true' } });
+    for (const [keys, label] of [[['↑', '↓'], t('chat.approval.review.selectHint')], [['↵'], picker.chooseHint], [['esc'], t('chat.approval.review.cancelHint')]] as const) {
+      const hint = footerEl.createSpan({ cls: 'claudian-ask-picker-hint' });
+      for (const key of keys) hint.createEl('kbd', { text: key });
+      hint.createSpan({ text: label });
     }
   }
 
@@ -464,12 +479,12 @@ export class InlineAskUserQuestion {
 
   #updateOptionVisuals(qIdx: number): void {
     const q = this.questions[qIdx];
-    const selected = this.answers.get(qIdx)!;
+    const selected = this.state.answers.get(qIdx)!;
     const isMulti = q.multiSelect;
 
     for (let i = 0; i < q.options.length; i++) {
       const item = this.currentItems[i];
-      const isSelected = selected.has(this.#getOptionValue(q.options[i]));
+      const isSelected = selected.has(askOptionValue(q.options[i]));
 
       item.toggleClass('is-selected', isSelected);
       item.setAttribute('aria-pressed', String(isSelected));
@@ -478,7 +493,7 @@ export class InlineAskUserQuestion {
 
     if (!isMulti && this.#canShowCustomInputForQuestion(q)) {
       const customRow = this.currentItems[q.options.length];
-      const hasCustomText = this.customInputs.get(qIdx)!.trim().length > 0;
+      const hasCustomText = this.state.customInputs.get(qIdx)!.trim().length > 0;
       if (customRow) {
         customRow.toggleClass('is-selected', hasCustomText);
         this.#setIndicator(customRow, false, hasCustomText);
@@ -519,29 +534,29 @@ export class InlineAskUserQuestion {
         e.stopPropagation();
         this.focusedItemIndex = Math.min(this.focusedItemIndex + 1, maxFocusIndex);
         this.#updateFocusIndicator();
-        this.rootEl.focus();
+        this.rootEl?.focus();
         return true;
       case 'ArrowUp':
         e.preventDefault();
         e.stopPropagation();
         this.focusedItemIndex = Math.max(this.focusedItemIndex - 1, 0);
         this.#updateFocusIndicator();
-        this.rootEl.focus();
+        this.rootEl?.focus();
         return true;
       case 'ArrowLeft':
         if (this.config.immediateSelect) return false;
         e.preventDefault();
         e.stopPropagation();
-        this.#switchTab(this.activeTabIndex - 1);
+        this.#switchTab(this.state.activeTabIndex - 1);
         return true;
       case 'Tab':
         if (this.config.immediateSelect) return false;
         e.preventDefault();
         e.stopPropagation();
         if (e.shiftKey) {
-          this.#switchTab(this.activeTabIndex - 1);
+          this.#switchTab(this.state.activeTabIndex - 1);
         } else {
-          this.#switchTab(this.activeTabIndex + 1);
+          this.#switchTab(this.state.activeTabIndex + 1);
         }
         return true;
       case 'Escape':
@@ -556,7 +571,7 @@ export class InlineAskUserQuestion {
 
   #handleKeyDown(e: KeyboardEvent): void {
     if (e.isComposing) return;
-    if (this.submitting) {
+    if (this.state.submitting) {
       e.preventDefault();
       e.stopPropagation();
       return;
@@ -569,28 +584,28 @@ export class InlineAskUserQuestion {
         e.preventDefault();
         e.stopPropagation();
         this.isInputFocused = false;
-        (this.rootEl.ownerDocument.activeElement as HTMLElement | null)?.blur();
-        this.rootEl.focus();
+        (this.rootEl?.ownerDocument.activeElement as HTMLElement | null)?.blur();
+        this.rootEl?.focus();
         return;
       }
       if (e.key === 'Tab' || e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
         this.isInputFocused = false;
-        (this.rootEl.ownerDocument.activeElement as HTMLElement | null)?.blur();
+        (this.rootEl?.ownerDocument.activeElement as HTMLElement | null)?.blur();
         if (e.key === 'Tab' && e.shiftKey) {
-          this.#switchTab(this.activeTabIndex - 1);
+          this.#switchTab(this.state.activeTabIndex - 1);
         } else {
-          this.#switchTab(this.activeTabIndex + 1);
+          this.#switchTab(this.state.activeTabIndex + 1);
         }
         return;
       }
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
-        (this.rootEl.ownerDocument.activeElement as HTMLElement | null)?.blur();
+        (this.rootEl?.ownerDocument.activeElement as HTMLElement | null)?.blur();
         this.isInputFocused = false;
-        const q = this.questions[this.activeTabIndex];
+        const q = this.questions[this.state.activeTabIndex];
         const maxIdx = this.#canShowCustomInputForQuestion(q) ? q.options.length : q.options.length - 1;
         if (e.key === 'ArrowUp') {
           this.focusedItemIndex = Math.max(this.focusedItemIndex - 1, 0);
@@ -598,28 +613,28 @@ export class InlineAskUserQuestion {
           this.focusedItemIndex = Math.min(this.focusedItemIndex + 1, maxIdx);
         }
         this.#updateFocusIndicator();
-        this.rootEl.focus();
+        this.rootEl?.focus();
         return;
       }
       return;
     }
 
     if (this.config.immediateSelect) {
-      const q = this.questions[this.activeTabIndex];
+      const q = this.questions[this.state.activeTabIndex];
       const maxIdx = q.options.length - 1;
       if (this.#handleNavigationKey(e, maxIdx)) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
-        if (this.focusedItemIndex <= maxIdx) {
-          this.selectOption(this.activeTabIndex, q.options[this.focusedItemIndex]);
+        if (this.focusedItemIndex !== NO_FOCUSED_ITEM && this.focusedItemIndex <= maxIdx) {
+          this.selectOption(this.state.activeTabIndex, q.options[this.focusedItemIndex]);
         }
       }
       return;
     }
 
-    const isSubmitTab = this.activeTabIndex === this.questions.length;
-    const q = this.questions[this.activeTabIndex];
+    const isSubmitTab = this.state.activeTabIndex === this.questions.length;
+    const q = this.questions[this.state.activeTabIndex];
     const maxFocusIndex = isSubmitTab
       ? 1
       : (this.#canShowCustomInputForQuestion(q) ? q.options.length : q.options.length - 1);
@@ -641,13 +656,13 @@ export class InlineAskUserQuestion {
       case 'ArrowRight':
         e.preventDefault();
         e.stopPropagation();
-        this.#switchTab(this.activeTabIndex + 1);
+        this.#switchTab(this.state.activeTabIndex + 1);
         break;
       case 'Enter':
         e.preventDefault();
         e.stopPropagation();
         if (this.focusedItemIndex < q.options.length) {
-          this.selectOption(this.activeTabIndex, q.options[this.focusedItemIndex]);
+          this.selectOption(this.state.activeTabIndex, q.options[this.focusedItemIndex]);
         } else if (this.#canShowCustomInputForQuestion(q)) {
           this.isInputFocused = true;
           const customRow = this.currentItems[this.focusedItemIndex];
@@ -659,7 +674,7 @@ export class InlineAskUserQuestion {
   }
 
   private handleSubmit(): void {
-    if (this.submitting || this.resolved) return;
+    if (!this.state.acceptsAnswer) return;
     const allAnswered = this.questions.every((_, i) => this.#isQuestionAnswered(i));
     if (!allAnswered) return;
 
@@ -667,19 +682,19 @@ export class InlineAskUserQuestion {
     for (let i = 0; i < this.questions.length; i++) {
       const question = this.questions[i];
       const key = question.id ?? question.question;
-      const selectedValues = [...this.answers.get(i)!];
-      const customInput = this.customInputs.get(i)!.trim();
+      const selectedValues = [...this.state.answers.get(i)!];
+      const customInput = this.state.customInputs.get(i)!.trim();
 
       if (question.multiSelect) {
         const answers = [...selectedValues];
         if (customInput) {
           answers.push(customInput);
         }
-        result[key] = answers;
+        Object.defineProperty(result, key, { value: answers, enumerable: true, writable: true, configurable: true });
         continue;
       }
 
-      result[key] = customInput || selectedValues[0] || '';
+      Object.defineProperty(result, key, { value: customInput || selectedValues[0] || '', enumerable: true, writable: true, configurable: true });
     }
     if (this.config.onSubmit) {
       void this.#submitAsync(result);
@@ -689,49 +704,37 @@ export class InlineAskUserQuestion {
   }
 
   async #submitAsync(result: AskUserAnswers): Promise<void> {
-    this.submitting = true;
-    this.submissionError = '';
-    this.rootEl.setAttribute('aria-busy', 'true');
-    this.#renderTabBar();
-    this.#renderTabContent();
+    if (!this.state.beginSubmit()) return;
+    this.#notifyChange();
     try {
       await this.config.onSubmit!(result);
       this.#handleResolve(result);
     } catch (error) {
-      if (this.resolved) return;
-      this.submissionError = error instanceof Error ? error.message : 'Could not send the answer. Please try again.';
-      this.submitting = false;
-      this.rootEl.setAttribute('aria-busy', 'false');
-      this.#renderTabBar();
-      this.#renderTabContent();
+      if (this.state.failSubmit(error instanceof Error ? error.message : t('chat.questions.sendFailed'))) this.#notifyChange();
     }
+  }
+
+  #notifyChange(): void {
+    if (this.state.onChange) this.state.onChange();
+    else this.refresh();
   }
 
   #canShowCustomInputForQuestion(question: AskUserQuestionItem): boolean {
     return this.config.showCustomInput && question.isOther === true;
   }
 
-  #getOptionValue(option: AskUserQuestionOption): string {
-    return option.value ?? option.label;
-  }
 
   #getSelectedLabels(idx: number): string[] {
-    const selected = this.answers.get(idx)!;
+    const selected = this.state.answers.get(idx)!;
     const question = this.questions[idx];
     return question.options
-      .filter(option => selected.has(this.#getOptionValue(option)))
+      .filter(option => selected.has(askOptionValue(option)))
       .map(option => option.label);
   }
 
   #handleResolve(result: Record<string, string | string[]> | null): void {
-    if (!this.resolved) {
-      this.resolved = true;
-      this.rootEl?.removeEventListener('keydown', this.boundKeyDown);
-      if (this.signal && this.abortHandler) {
-        this.signal.removeEventListener('abort', this.abortHandler);
-        this.abortHandler = null;
-      }
-      this.rootEl?.remove();
+    if (this.state.resolve()) {
+      this.disposePresentation();
       this.resolveCallback(result);
     }
   }

@@ -1,13 +1,36 @@
 import type { PermissionMode as SDKPermissionMode } from '@anthropic-ai/claude-agent-sdk';
 
-import { getProviderConfig } from '../../core/providers/providerConfig';
-import type {
-  ProviderPermissionModeOption,
-  ProviderPermissionModePolicy,
-} from '../../core/providers/types';
+import {
+  buildPermissionModeOptions,
+  type ProviderPermissionModeDefinition,
+} from '../../core/providers/permissionModes';
+import type { ProviderPermissionModeOption } from '../../core/providers/types';
 
-export const CLAUDE_PERMISSION_MODES = ['auto', 'manual', 'acceptEdits', 'yolo'] as const;
-export type ClaudePermissionMode = typeof CLAUDE_PERMISSION_MODES[number];
+/** Stored values in menu order. */
+export const CLAUDE_PERMISSION_MODE_DEFINITIONS = Object.freeze([
+  { value: 'auto', label: 'Auto', description: { key: 'chat.permissionMode.claude.autoDesc' } },
+  { value: 'manual', label: 'Manual', description: { key: 'chat.permissionMode.claude.manualDesc' } },
+  {
+    value: 'acceptEdits',
+    label: 'Accept edits',
+    description: { key: 'chat.permissionMode.claude.acceptEditsDesc' },
+  },
+  {
+    value: 'yolo',
+    label: 'YOLO',
+    description: { key: 'chat.permissionMode.claude.yoloDesc' },
+    bypassesApprovals: true,
+  },
+] as const satisfies readonly ProviderPermissionModeDefinition[]);
+export type ClaudePermissionMode = typeof CLAUDE_PERMISSION_MODE_DEFINITIONS[number]['value'];
+const CLAUDE_PERMISSION_MODES: readonly ClaudePermissionMode[] = CLAUDE_PERMISSION_MODE_DEFINITIONS
+  .map(definition => definition.value);
+
+/**
+ * The policy's fail-closed mode for unknown stored values; runtime code uses it when no valid mode
+ * is selected. The policy itself lives in the model policy because its migration reads settings.
+ */
+export const CLAUDE_FALLBACK_PERMISSION_MODE: ClaudePermissionMode = 'manual';
 
 const SDK_PERMISSION_MODES: Record<ClaudePermissionMode, SDKPermissionMode> = {
   auto: 'auto',
@@ -15,37 +38,6 @@ const SDK_PERMISSION_MODES: Record<ClaudePermissionMode, SDKPermissionMode> = {
   acceptEdits: 'acceptEdits',
   yolo: 'bypassPermissions',
 };
-
-/** Retired Safe-toggle targets, stored as `providerConfigs.claude.safeMode`. */
-const LEGACY_SAFE_MODES: Readonly<Record<string, ClaudePermissionMode>> = {
-  auto: 'auto',
-  default: 'manual',
-  acceptEdits: 'acceptEdits',
-};
-
-export const CLAUDE_PERMISSION_MODE_POLICY: ProviderPermissionModePolicy = Object.freeze({
-  values: CLAUDE_PERMISSION_MODES,
-  fallbackValue: 'manual',
-  defaultValue: 'auto',
-  migrateValue(value: string, settings: Record<string, unknown>): string | undefined {
-    if (value !== 'normal') return undefined;
-    // The retired Safe toggle ran the configured safe mode, which defaulted to acceptEdits.
-    const safeMode = getProviderConfig(settings, 'claude').safeMode;
-    return safeMode === undefined ? 'acceptEdits' : typeof safeMode === 'string' ? LEGACY_SAFE_MODES[safeMode] : undefined;
-  },
-});
-
-export const CLAUDE_PERMISSION_MODE_OPTIONS: readonly ProviderPermissionModeOption[] = Object.freeze([
-  { value: 'auto', label: 'Auto', description: 'Claude handles permission decisions' },
-  { value: 'manual', label: 'Manual', description: 'Always ask before making changes' },
-  { value: 'acceptEdits', label: 'Accept edits', description: 'Automatically accept all file edits' },
-  {
-    value: 'yolo',
-    label: 'YOLO',
-    description: 'Accept all permissions without asking',
-    bypassesApprovals: true,
-  },
-]);
 
 export function isClaudePermissionMode(value: unknown): value is ClaudePermissionMode {
   return (CLAUDE_PERMISSION_MODES as readonly unknown[]).includes(value);
@@ -58,4 +50,8 @@ export function toClaudeSDKPermissionMode(mode: ClaudePermissionMode): SDKPermis
 /** Native modes outside the four offered (plan, dontAsk, ...) have no toolbar value. */
 export function fromClaudeSDKPermissionMode(mode: unknown): ClaudePermissionMode | null {
   return CLAUDE_PERMISSION_MODES.find(value => SDK_PERMISSION_MODES[value] === mode) ?? null;
+}
+
+export function getClaudePermissionModeOptions(): ProviderPermissionModeOption[] {
+  return buildPermissionModeOptions(CLAUDE_PERMISSION_MODE_DEFINITIONS);
 }

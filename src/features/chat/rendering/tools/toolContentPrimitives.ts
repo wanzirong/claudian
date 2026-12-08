@@ -1,6 +1,7 @@
 import { setIcon } from 'obsidian';
 
 import { getToolIcon, MCP_ICON_MARKER } from '@/core/tools/toolIcons';
+import { t } from '@/i18n/i18n';
 import { appendMCPIcon } from '@/shared/icons';
 
 export function setToolIcon(el: HTMLElement, name: string): void {
@@ -30,7 +31,11 @@ export function getInputText(input: Record<string, unknown>, key: string, fallba
 
 export function truncateText(text: string, maxLength: number): string {
   if (text.length <= maxLength) return text;
-  return text.substring(0, maxLength) + '...';
+  let end = maxLength;
+  const before = text.charCodeAt(end - 1);
+  const after = text.charCodeAt(end);
+  if (before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF) end--;
+  return text.substring(0, end) + '...';
 }
 
 export function fileNameOnly(filePath: string): string {
@@ -59,7 +64,7 @@ export function formatToolDisplayValue(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
-export function renderEmptyResult(container: HTMLElement, text = 'No result'): void {
+export function renderEmptyResult(container: HTMLElement, text = t('chat.tools.noResult')): void {
   container.createDiv({ cls: 'claudian-tool-empty', text });
 }
 
@@ -90,7 +95,7 @@ export function renderLinesExpanded(
   if (truncated) {
     linesEl.createDiv({
       cls: 'claudian-tool-truncated',
-      text: `... ${lineCount - maxLines} more lines`,
+      text: t('chat.tools.moreLines', { count: lineCount - maxLines }),
     });
   }
 }

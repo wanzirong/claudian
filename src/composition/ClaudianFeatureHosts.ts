@@ -2,13 +2,11 @@ import type { App } from 'obsidian';
 
 import type { ConversationRepository } from '@/app/conversations/ConversationRepository';
 import type { ConversationService } from '@/app/conversations/ConversationService';
-import type { SessionSnapshotStore } from '@/app/conversations/SessionSnapshotStore';
+import type { ProjectService } from '@/app/projects/ProjectService';
 import type { ChatModelSelectionCoordinator } from '@/app/settings/ChatModelSelectionCoordinator';
 import type { EnvironmentSettingsService } from '@/app/settings/EnvironmentSettingsService';
 import type { SettingsCoordinator } from '@/app/settings/SettingsCoordinator';
-import type { TabWorkspaceMigrationCoordinator } from '@/app/storage/TabWorkspaceMigrationCoordinator';
 import type { SharedAppStorage } from '@/core/bootstrap/storage';
-import type { AppTabManagerState } from '@/core/bootstrap/tabManagerState';
 import { resolveConversationModel } from '@/core/providers/conversationModel';
 import type { ProviderHost } from '@/core/providers/ProviderHost';
 import type { ProviderId } from '@/core/providers/types';
@@ -16,17 +14,18 @@ import type {
   ClaudianSettings,
   Conversation,
   ConversationMeta,
+  ConversationMetadataSnapshot,
   ConversationMutablePatch,
+  ConversationOrigin,
   ConversationSummary,
   StoredChatModelSelection,
 } from '@/core/types';
-import type {
-  ChatFeatureHost,
-  ChatViewHost,
-  TabWorkspaceStateDeliveryRegistration,
-} from '@/features/chat/ChatFeatureHost';
+import type { ChatFeatureHost, ChatProjects, ChatSessionRuntimes } from '@/features/chat/ChatFeatureHost';
 import type { ClaudianView } from '@/features/chat/ClaudianView';
 import type { ConversationLifecycle } from '@/features/chat/conversation/ConversationLifecycle';
+import type { SessionToolBinding } from '@/features/chat/execution/ChatExecutionCoordinator';
+import type { SessionMessagingService } from '@/features/chat/session-messaging/SessionMessagingService';
+import type { SessionRuntimePool } from '@/features/chat/sessions/SessionRuntimePool';
 import type { ZenModeSource } from '@/features/chat/zen/types';
 import type { ZenModeController } from '@/features/chat/zen/ZenModeController';
 import type { FeatureHost } from '@/features/FeatureHost';
@@ -47,13 +46,14 @@ export interface FeatureHostDomains {
 }
 
 export interface ChatFeatureHostDomains extends FeatureHostDomains {
+  readonly sessionRuntimes: SessionRuntimePool;
+  readonly sessionMessaging: SessionMessagingService;
   readonly conversations: ConversationService;
   readonly executionPersistence: ConversationRepository;
   readonly chatModelSelection: ChatModelSelectionCoordinator;
-  readonly sessionSnapshots: SessionSnapshotStore;
-  readonly tabWorkspaceMigration: TabWorkspaceMigrationCoordinator;
   readonly conversationLifecycle: ConversationLifecycle;
   readonly zenMode: Pick<ZenModeController, 'register'>;
+  readonly projects: ProjectService;
 }
 
 /** Feature-neutral application capabilities for settings, inline edit, and chat. */
@@ -84,10 +84,6 @@ export class ClaudianFeatureHost implements FeatureHost {
     return this.domains.environment.getActiveEnvironmentVariables(providerId);
   }
 
-  getAgentSkillResourceGeneration(): number {
-    return this.domains.agentSkills.getGeneration();
-  }
-
   notifyAgentSkillsChanged(): Promise<void> {
     return this.domains.agentSkills.notifyChanged();
   }
@@ -113,23 +109,27 @@ export class ClaudianFeatureHost implements FeatureHost {
 
 /** Chat capabilities: conversations, execution persistence, tab workspace state, and views. */
 export class ClaudianChatFeatureHost extends ClaudianFeatureHost implements ChatFeatureHost {
+  readonly sessionRuntimes: ChatSessionRuntimes;
   readonly chatModelSelection: ChatModelSelectionCoordinator;
   readonly executionPersistence: ConversationRepository;
   readonly conversationLifecycle: ConversationLifecycle;
+  readonly projects: ChatProjects;
 
   constructor(protected readonly domains: ChatFeatureHostDomains) {
     super(domains);
+    this.sessionRuntimes = domains.sessionRuntimes;
     this.chatModelSelection = domains.chatModelSelection;
     this.executionPersistence = domains.executionPersistence;
     this.conversationLifecycle = domains.conversationLifecycle;
+    this.projects = domains.projects;
   }
 
-  writeSessionSnapshot(conversationId: string, markdown: string): Promise<string> {
-    return this.domains.sessionSnapshots.write(conversationId, markdown);
+  getAgentSkillResourceGeneration(): number {
+    return this.domains.agentSkills.getGeneration();
   }
 
-  getSessionSnapshotDirectory(): string {
-    return this.domains.sessionSnapshots.directory;
+  bindSessionTools(conversationId: string): SessionToolBinding {
+    return this.domains.sessionMessaging.bindSessionTools(conversationId);
   }
 
   createConversation(options?: {
@@ -137,6 +137,8 @@ export class ClaudianChatFeatureHost extends ClaudianFeatureHost implements Chat
     sessionId?: string;
     selectedModel?: string;
     linkedContentPath?: string;
+    projectId?: string;
+    origin?: ConversationOrigin;
   }): Promise<Conversation> {
     return this.domains.conversations.createConversation(options);
   }
@@ -153,47 +155,51 @@ export class ClaudianChatFeatureHost extends ClaudianFeatureHost implements Chat
     return this.domains.conversations.deleteConversation(id);
   }
 
-  handleMissingProviderSession(
-    id: string,
-    missingProviderSessionId?: string,
-  ): Promise<'deleted' | 'reset' | 'preserved' | 'not_found'> {
-    return this.domains.conversations.handleMissingProviderSession(id, missingProviderSessionId);
-  }
-
   renameConversation(id: string, title: string): Promise<void> {
     return this.domains.conversations.renameConversation(id, title);
+  }
+
+  completeConversationTitleGeneration(id: string, expectedTitle: string, title: string | null): Promise<void> {
+    return this.domains.conversations.completeConversationTitleGeneration(id, expectedTitle, title);
   }
 
   setLinkedContentPinned(contentPath: string, isPinned: boolean): Promise<void> {
     return this.domains.conversations.setLinkedContentPinned(contentPath, isPinned);
   }
 
-  rewriteLinkedContentPaths(oldPath: string, newPath: string, includeDescendants: boolean): Promise<void> {
-    return this.domains.conversations.rewriteLinkedContentPaths(oldPath, newPath, includeDescendants);
-  }
-
   getWorkspaceConversationIds(): ReadonlySet<string> {
     return this.domains.views.getWorkspaceConversationIds();
   }
 
-  updateConversation(id: string, updates: ConversationMutablePatch): Promise<void> {
-    return this.domains.conversations.updateConversation(id, updates);
+  updateConversation(id: string, updates: ConversationMutablePatch, options?: { retainHistory?: boolean }): Promise<void> {
+    return this.domains.conversations.updateConversation(id, updates, options);
   }
 
-  getConversationById(id: string): Promise<Conversation | null> {
+  async getConversationById(id: string): Promise<Conversation | null> {
+    // An open session owns its transcript; the repository holds no copy of it.
+    const runtime = this.domains.sessionRuntimes.get(id);
+    const model = runtime?.conversationId === id ? runtime.peekModel : null;
+    if (model?.hydrationState === 'ready') {
+      const metadata = this.domains.conversations.getConversationMetadata(id);
+      return metadata && { ...metadata, messages: [...model.state.messages] };
+    }
     return this.domains.conversations.getConversationById(id);
   }
 
-  getCachedConversation(id: string): Conversation | null {
-    return this.domains.conversations.getCachedConversation(id);
+  loadConversationForSession(id: string): Promise<Conversation | null> {
+    return this.domains.conversations.loadConversationForSession(id);
+  }
+
+  getReconciledConversation(id: string): Promise<ConversationMetadataSnapshot | null> {
+    return this.domains.conversations.getReconciledConversation(id);
   }
 
   getConversationSummary(id: string): ConversationSummary | null {
     return this.domains.conversations.getConversationSummary(id);
   }
 
-  getConversationSync(id: string): Conversation | null {
-    return this.domains.conversations.getConversationSync(id);
+  getConversationMetadata(id: string): ConversationMetadataSnapshot | null {
+    return this.domains.conversations.getConversationMetadata(id);
   }
 
   getConversationList(): ConversationMeta[] {
@@ -202,21 +208,6 @@ export class ClaudianChatFeatureHost extends ClaudianFeatureHost implements Chat
 
   ensureConversationMetadataLoaded(conversationIds: readonly string[]): Promise<void> {
     return this.domains.conversations.ensureConversationMetadataLoaded(conversationIds);
-  }
-
-  registerTabWorkspaceStateDelivery(
-    view: ChatViewHost,
-    hasViewScopedState: boolean,
-  ): TabWorkspaceStateDeliveryRegistration {
-    return this.domains.tabWorkspaceMigration.registerStateDelivery(view, hasViewScopedState);
-  }
-
-  claimLegacyTabManagerState(): Promise<AppTabManagerState | null> {
-    return this.domains.tabWorkspaceMigration.claimLegacyState();
-  }
-
-  completeLegacyTabManagerStateMigration(): Promise<void> {
-    return this.domains.tabWorkspaceMigration.completeMigration();
   }
 
   registerZenModeSource(source: ZenModeSource): () => void {

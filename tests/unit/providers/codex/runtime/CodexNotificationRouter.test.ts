@@ -1,3 +1,4 @@
+import { encodeRecoveryPrompt } from '@/core/prompt/recoveryPrompt';
 import type { StreamChunk } from '@/core/types';
 import { CodexNotificationRouter } from '@/providers/codex/runtime/CodexNotificationRouter';
 
@@ -11,6 +12,32 @@ describe('CodexNotificationRouter', () => {
       (chunk) => chunks.push(chunk),
       '/workspace',
     );
+  });
+
+  describe.each([
+    { type: 'imageView', id: 'call_img1', name: 'Read',
+      item: { path: '/vault/attachments/cat.png' }, completed: {},
+      input: { file_path: '/vault/attachments/cat.png' }, result: {} },
+    { type: 'webSearch', id: 'ws_abc', name: 'WebSearch',
+      item: { query: 'codex documentation' }, completed: { status: 'completed' },
+      input: { query: 'codex documentation' }, result: {} },
+    { type: 'collabAgentToolCall', id: 'call_agent1', name: 'spawn_agent',
+      item: { tool: 'spawnAgent', status: 'inProgress' }, completed: { status: 'completed' },
+      result: {} },
+    { type: 'mcpToolCall', id: 'call_mcp1', name: 'mcp__codex__list_mcp_resources',
+      item: { server: 'codex', tool: 'list_mcp_resources', status: 'inProgress', arguments: {}, result: null, error: null, durationMs: null },
+      completed: { status: 'completed', result: { content: [{ type: 'text', text: '{"resources":[]}' }] }, durationMs: 444 },
+      input: {}, result: { content: '{"resources":[]}' } },
+  ])('$type native lifecycle', ({ type, id, name, item, completed, input, result }) => {
+    it.each(['started', 'completed'] as const)('maps item/%s without requiring a preceding start', phase => {
+      router.handleNotification(`item/${phase}`, {
+        threadId: 't1', turnId: 'turn1', item: { type, id, ...item, ...(phase === 'completed' ? completed : {}) },
+      });
+      expect(chunks).toMatchObject([
+        { type: 'tool_use', id, name, ...(input ? { input } : {}) },
+        ...(phase === 'completed' ? [{ type: 'tool_result', id, isError: false, ...result }] : []),
+      ]);
+    });
   });
 
   describe('text streaming', () => {
@@ -38,20 +65,34 @@ describe('CodexNotificationRouter', () => {
       expect(chunks.filter(chunk => chunk.type === 'tool_result')).toHaveLength(1);
     });
 
-    it('accumulates multiple deltas', () => {
-      router.handleNotification('item/agentMessage/delta', {
-        threadId: 't1', turnId: 'turn1', itemId: 'msg1', delta: 'Hello',
-      });
-      expect(chunks).toEqual([{ type: 'text', content: 'Hello' }]);
+    it.each([
+      ['different prose', 'I will inspect the file.', 'The answer is 42.'],
+      ['repeated prose', 'Done.', 'Done.'],
+    ])('deduplicates per-message fallback after a tool boundary (%s)', (_label, commentary, answer) => {
+      router.handleNotification('item/completed', { item: {
+        type: 'agentMessage', id: 'commentary', text: commentary, phase: 'commentary',
+      } });
+      router.handleNotification('event_msg', { type: 'agent_message', message: commentary, phase: 'commentary' });
+      router.handleNotification('item/started', { item: {
+        type: 'commandExecution', id: 'cmd', command: 'echo 42', status: 'inProgress',
+      } });
+      router.handleNotification('item/completed', { item: {
+        type: 'commandExecution', id: 'cmd', command: 'echo 42', status: 'completed',
+        aggregatedOutput: '42\n', exitCode: 0,
+      } });
+      router.handleNotification('item/agentMessage/delta', { itemId: 'answer', delta: answer.slice(0, 3) });
+      router.handleNotification('rawResponseItem/completed', { item: {
+        type: 'message', role: 'assistant', content: [{ type: 'output_text', text: answer }],
+      } });
+      router.handleNotification('item/completed', { item: {
+        type: 'agentMessage', id: 'answer', text: answer, phase: 'final_answer',
+      } });
+      router.handleNotification('event_msg', { type: 'agent_message', message: answer, phase: 'final_answer' });
 
-      router.handleNotification('item/agentMessage/delta', {
-        threadId: 't1', turnId: 'turn1', itemId: 'msg1', delta: ' world',
-      });
-
-      expect(chunks).toEqual([
-        { type: 'text', content: 'Hello' },
-        { type: 'text', content: ' world' },
-      ]);
+      expect(chunks.filter(chunk => chunk.type === 'text').map(chunk => chunk.content).join(''))
+        .toBe(commentary + answer);
+      expect(chunks.filter(chunk => chunk.type === 'tool_use')).toHaveLength(1);
+      expect(chunks.filter(chunk => chunk.type === 'tool_result')).toHaveLength(1);
     });
 
     it('emits only missing assistant text from raw completed messages', () => {
@@ -536,7 +577,12 @@ describe('CodexNotificationRouter', () => {
       });
     });
 
-    it('maps commandExecution item/completed to tool_result chunk', () => {
+    it.each([
+      'test\n',
+      'Report heading\nOutput:\n42\n',
+      '{"output":"Literal JSON value","count":2}',
+      'Exit code: 1\nOutput:\nLiteral log example\n',
+    ])('preserves literal native command output %j', output => {
       router.handleNotification('item/completed', {
         item: {
           type: 'commandExecution',
@@ -547,7 +593,7 @@ describe('CodexNotificationRouter', () => {
           source: 'unifiedExecStartup',
           status: 'completed',
           commandActions: [{ type: 'unknown', command: 'echo test' }],
-          aggregatedOutput: 'test\n',
+          aggregatedOutput: output,
           exitCode: 0,
           durationMs: 100,
         },
@@ -559,7 +605,7 @@ describe('CodexNotificationRouter', () => {
       expect(chunks[1]).toMatchObject({
         type: 'tool_result',
         id: 'call_abc',
-        content: 'test\n',
+        content: output,
         isError: false,
       });
     });
@@ -3762,46 +3808,6 @@ describe('CodexNotificationRouter', () => {
     });
   });
 
-  describe('imageView tool', () => {
-    it('maps imageView item/started to tool_use chunk', () => {
-      router.handleNotification('item/started', {
-        item: {
-          type: 'imageView',
-          id: 'call_img1',
-          path: '/vault/attachments/cat.png',
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0]).toMatchObject({
-        type: 'tool_use',
-        id: 'call_img1',
-        name: 'Read',
-        input: { file_path: '/vault/attachments/cat.png' },
-      });
-    });
-
-    it('maps imageView item/completed to tool_result chunk', () => {
-      router.handleNotification('item/completed', {
-        item: {
-          type: 'imageView',
-          id: 'call_img1',
-          path: '/vault/attachments/cat.png',
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(2);
-      expect(chunks[1]).toMatchObject({
-        type: 'tool_result',
-        id: 'call_img1',
-        isError: false,
-      });
-    });
-  });
 
   it.each([
     [false, false], [false, true], [true, false], [true, true],
@@ -3827,6 +3833,79 @@ describe('CodexNotificationRouter', () => {
     expect(new Set(chunks.filter(chunk => chunk.type === 'tool_use').map(chunk => chunk.id)).size).toBe(1);
     expect(chunks.filter(chunk => chunk.type === 'tool_result').at(-1)).toMatchObject({ content: 'check failed\n', isError: true });
     expect(JSON.stringify(chunks)).not.toContain('tokens_left');
+  });
+
+  it('keeps a child MCP call open through a script yield until its native completion', () => {
+    const childRouter = new CodexNotificationRouter(chunk => chunks.push(chunk), '/workspace', true);
+    childRouter.beginTurn();
+    childRouter.handleNotification('rawResponseItem/completed', { item: {
+      type: 'custom_tool_call', name: 'exec', call_id: 'call-mcp', input: 'text(await tools.mcp__codex_apps__github_fetch({url:"https://example.com/a"}));',
+    } });
+    const native = { type: 'mcpToolCall', id: 'exec-mcp', server: 'codex_apps', tool: 'github.fetch', arguments: { url: 'https://example.com/a' } };
+    childRouter.handleNotification('item/started', { item: { ...native, status: 'inProgress', result: null, error: null } });
+    childRouter.handleNotification('rawResponseItem/completed', { item: {
+      type: 'custom_tool_call_output', call_id: 'call-mcp', output: 'Script running with cell ID 42\nWall time 10.0 seconds\nOutput:\n',
+    } });
+    childRouter.handleNotification('item/completed', { item: { ...native, status: 'failed', error: null,
+      result: { content: [{ type: 'text', text: 'Repository not accessible' }] } } });
+    childRouter.handleNotification('turn/completed', { turn: { id: 'turn1', items: [], status: 'completed', error: null } });
+
+    expect(chunks.filter(chunk => chunk.type === 'tool_result')).toEqual([
+      expect.objectContaining({ content: 'Repository not accessible', isError: true }),
+    ]);
+  });
+
+  // Codex 0.167.2 (probed): a blocking Stop hook's feedback continues the same turn as a `hookPrompt` item,
+  // also echoed as a raw harness user message and replayed by completion recovery.
+  describe('Stop hook prompts', () => {
+    const hookRunId = 'stop:0:/<session-flags>/config.toml';
+    const answer = (id: string, text: string) => router.handleNotification('item/completed', {
+      threadId: 't1', turnId: 'turn1', item: { type: 'agentMessage', id, text, phase: 'final_answer' },
+    });
+    const hookPrompt = (method: string, fragments: unknown[]) => router.handleNotification(method, {
+      threadId: 't1', turnId: 'turn1', item: { type: 'hookPrompt', id: 'msg_hook', fragments },
+    });
+
+    it('marks the boundary once between the reply it sent back and the continued answer', () => {
+      router.beginTurn();
+      answer('first', 'ANSWER DONE');
+      router.handleNotification('hook/completed', { threadId: 't1', turnId: 'turn1', run: {
+        id: hookRunId, eventName: 'stop', scope: 'turn', status: 'blocked', entries: [{ kind: 'feedback', text: 'Now run: echo checked' }],
+      } });
+      router.handleNotification('rawResponseItem/completed', { threadId: 't1', turnId: 'turn1', item: {
+        type: 'message', id: 'msg_hook', role: 'user',
+        content: [{ type: 'input_text', text: '<hook_prompt hook_run_id="stop:0:/&lt;session-flags&gt;/config.toml">Now run: echo checked</hook_prompt>' }],
+      } });
+      const fragments = [{ text: 'Now run: echo checked', hookRunId }];
+      hookPrompt('item/started', fragments);
+      hookPrompt('item/completed', fragments);
+      // Completion recovery replays every item of the turn.
+      hookPrompt('item/completed', fragments);
+      answer('second', 'checked');
+
+      // The boundary closes the reply's message; the continued answer starts the next one.
+      expect(chunks).toEqual([
+        { type: 'assistant_message_start', itemId: 'first' },
+        { type: 'text', content: 'ANSWER DONE' },
+        { type: 'stop_hook', content: 'Now run: echo checked' },
+        { type: 'assistant_message_start', itemId: 'second' },
+        { type: 'text', content: 'checked' },
+      ]);
+    });
+
+    it('joins the feedback of every blocking Stop hook and ignores other hooks\' prompts', () => {
+      router.beginTurn();
+      hookPrompt('item/completed', [
+        { text: 'Run the tests.', hookRunId },
+        { text: 'Unrelated context.', hookRunId: 'user_prompt_submit:0:/hooks.json' },
+        { text: 'Update the changelog.', hookRunId: 'stop:1:/hooks.json' },
+      ]);
+      router.handleNotification('item/completed', { threadId: 't1', turnId: 'turn1', item: {
+        type: 'hookPrompt', id: 'other', fragments: [{ text: 'Only context.', hookRunId: 'session_start:0:/hooks.json' }],
+      } });
+
+      expect(chunks).toEqual([{ type: 'stop_hook', content: 'Run the tests.\n\nUpdate the changelog.' }]);
+    });
   });
 
   describe('webSearch tool', () => {
@@ -3972,26 +4051,6 @@ describe('CodexNotificationRouter', () => {
       ]);
     });
 
-    it('maps webSearch item/started to tool_use chunk', () => {
-      router.handleNotification('item/started', {
-        item: {
-          type: 'webSearch',
-          id: 'ws_abc',
-          query: 'codex documentation',
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0]).toMatchObject({
-        type: 'tool_use',
-        id: 'ws_abc',
-        name: 'WebSearch',
-        input: { query: 'codex documentation' },
-      });
-    });
-
     it('preserves open_page metadata from webSearch items', () => {
       router.handleNotification('item/started', {
         item: {
@@ -4012,26 +4071,6 @@ describe('CodexNotificationRouter', () => {
         id: 'ws_open',
         name: 'WebSearch',
         input: { actionType: 'open_page', url: 'https://example.com/docs' },
-      });
-    });
-
-    it('maps webSearch item/completed to tool_result chunk', () => {
-      router.handleNotification('item/completed', {
-        item: {
-          type: 'webSearch',
-          id: 'ws_abc',
-          query: 'codex documentation',
-          status: 'completed',
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(2);
-      expect(chunks[1]).toMatchObject({
-        type: 'tool_result',
-        id: 'ws_abc',
-        isError: false,
       });
     });
 
@@ -4084,46 +4123,6 @@ describe('CodexNotificationRouter', () => {
       expect(chunks.filter(chunk => chunk.type === 'tool_result')).toEqual([
         { type: 'tool_result', id: 'send', content: '{"error":"permission denied"}', isError: true },
       ]);
-    });
-
-    it('maps collabAgentToolCall item/started to tool_use chunk', () => {
-      router.handleNotification('item/started', {
-        item: {
-          type: 'collabAgentToolCall',
-          id: 'call_agent1',
-          tool: 'spawnAgent',
-          status: 'inProgress',
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0]).toMatchObject({
-        type: 'tool_use',
-        id: 'call_agent1',
-        name: 'spawn_agent',
-      });
-    });
-
-    it('maps collabAgentToolCall item/completed to tool_result chunk', () => {
-      router.handleNotification('item/completed', {
-        item: {
-          type: 'collabAgentToolCall',
-          id: 'call_agent1',
-          tool: 'spawnAgent',
-          status: 'completed',
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(2);
-      expect(chunks[1]).toMatchObject({
-        type: 'tool_result',
-        id: 'call_agent1',
-        isError: false,
-      });
     });
 
     it('ignores a late same-ID raw function call after canonical collab completion', () => {
@@ -4568,59 +4567,8 @@ describe('CodexNotificationRouter', () => {
   });
 
   describe('mcpToolCall', () => {
-    it('maps mcpToolCall item/started to tool_use chunk with server__tool name', () => {
-      router.handleNotification('item/started', {
-        item: {
-          type: 'mcpToolCall',
-          id: 'call_mcp1',
-          server: 'codex',
-          tool: 'list_mcp_resources',
-          status: 'inProgress',
-          arguments: {},
-          result: null,
-          error: null,
-          durationMs: null,
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
 
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0]).toMatchObject({
-        type: 'tool_use',
-        id: 'call_mcp1',
-        name: 'mcp__codex__list_mcp_resources',
-        input: {},
-      });
-    });
-
-    it('maps mcpToolCall item/completed to tool_result with content text', () => {
-      router.handleNotification('item/completed', {
-        item: {
-          type: 'mcpToolCall',
-          id: 'call_mcp1',
-          server: 'codex',
-          tool: 'list_mcp_resources',
-          status: 'completed',
-          arguments: {},
-          result: { content: [{ type: 'text', text: '{"resources":[]}' }] },
-          error: null,
-          durationMs: 444,
-        },
-        threadId: 't1',
-        turnId: 'turn1',
-      });
-
-      expect(chunks).toHaveLength(2);
-      expect(chunks[1]).toMatchObject({
-        type: 'tool_result',
-        id: 'call_mcp1',
-        content: '{"resources":[]}',
-        isError: false,
-      });
-    });
-
-    it('maps failed mcpToolCall to error tool_result', () => {
+    it.each(['Connection refused', { message: 'Connection refused' }])('maps failed mcpToolCall with error %j to error tool_result', error => {
       router.handleNotification('item/completed', {
         item: {
           type: 'mcpToolCall',
@@ -4630,7 +4578,7 @@ describe('CodexNotificationRouter', () => {
           status: 'failed',
           arguments: {},
           result: null,
-          error: 'Connection refused',
+          error,
           durationMs: 100,
         },
         threadId: 't1',
@@ -4648,6 +4596,45 @@ describe('CodexNotificationRouter', () => {
   });
 
   describe('dynamicToolCall', () => {
+    it.each(['claudian_list_destinations', 'claudian_send_message'])('normalizes live session tool %s and retains its native name', tool => {
+      router.handleNotification('item/started', { item: { type: 'dynamicToolCall', id: 'session-tool', namespace: 'claudian_sessions', tool, arguments: {}, status: 'inProgress' } });
+      expect(chunks).toEqual([expect.objectContaining({ type: 'tool_use', name: tool, providerPayload: { rawName: tool } })]);
+    });
+
+    it('coalesces a projected session call with its script envelope under the neutral name', () => {
+      router.handleNotification('rawResponseItem/completed', { item: {
+        type: 'custom_tool_call', name: 'exec', call_id: 'session-script',
+        input: 'text(await tools.claudian_sessions__claudian_list_destinations({}));',
+      } });
+      const item = { type: 'dynamicToolCall', id: 'session-native', namespace: 'claudian_sessions',
+        tool: 'claudian_list_destinations', arguments: {} };
+      router.handleNotification('item/started', { item: { ...item, status: 'inProgress' } });
+      router.handleNotification('item/completed', { item: { ...item, status: 'completed',
+        contentItems: [{ type: 'inputText', text: '[]' }], success: true } });
+      router.handleNotification('rawResponseItem/completed', { item: {
+        type: 'custom_tool_call_output', call_id: 'session-script', output: '[]',
+      } });
+      router.handleNotification('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+      expect(chunks.filter(chunk => chunk.type === 'tool_use')).toEqual([expect.objectContaining({
+        name: 'claudian_list_destinations', providerPayload: { rawName: 'claudian_list_destinations' },
+      })]);
+      expect(chunks.map(chunk => chunk.type)).toEqual(['tool_use', 'tool_result', 'done']);
+    });
+
+    it('retains the namespaced session name when only a script fallback is available', () => {
+      router.handleNotification('rawResponseItem/completed', { item: {
+        type: 'custom_tool_call', name: 'exec', call_id: 'session-script',
+        input: 'text(await tools.claudian_sessions__claudian_list_destinations({}));',
+      } });
+      router.handleNotification('rawResponseItem/completed', { item: {
+        type: 'custom_tool_call_output', call_id: 'session-script', output: '[]',
+      } });
+      router.handleNotification('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+      expect(chunks.filter(chunk => chunk.type === 'tool_use')).toEqual([expect.objectContaining({
+        name: 'claudian_list_destinations', providerPayload: { rawName: 'claudian_sessions__claudian_list_destinations' },
+      })]);
+    });
+
     it('coalesces a namespaced script tool with its native dynamic lifecycle before the answer', () => {
       router.handleNotification('rawResponseItem/completed', { item: {
         type: 'custom_tool_call', name: 'exec', call_id: 'dependencies-script',
@@ -4958,6 +4945,28 @@ describe('CodexNotificationRouter', () => {
 
       expect(chunks).toEqual([
         { type: 'user_message_start', itemId: 'u1', content: 'what was in this img?' },
+      ]);
+    });
+
+    it('shows only the current input of a replayed-history prompt with image markup', () => {
+      const replay = encodeRecoveryPrompt('User: Embed a chart\n\nAssistant: Use <image href="chart.png"></image>.', 'Make it 64px');
+      router.handleNotification('item/started', {
+        item: {
+          type: 'userMessage',
+          id: 'u1',
+          content: [
+            { type: 'text', text: '<image name=[Image #1] path="/tmp/1-image-1.png">' },
+            { type: 'localImage', path: '/tmp/1-image-1.png' },
+            { type: 'text', text: '</image>' },
+            { type: 'text', text: replay },
+          ],
+        },
+        threadId: 't1',
+        turnId: 'turn1',
+      });
+
+      expect(chunks).toEqual([
+        { type: 'user_message_start', itemId: 'u1', content: 'Make it 64px' },
       ]);
     });
 

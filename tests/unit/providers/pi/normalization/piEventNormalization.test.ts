@@ -5,8 +5,14 @@ import {
   normalizePiRPCEvent,
   type PiEventNormalizationState,
 } from '@/providers/pi/normalization/piEventNormalization';
+import { normalizePiToolName } from '@/providers/pi/normalization/piToolNormalization';
 
 describe('Pi event normalization', () => {
+  it.each(['claudian_list_destinations', 'claudian_send_message'])('preserves the session tool name and native payload: %s', name => {
+    expect(normalizePiRPCEvent({ type: 'tool_execution_start', toolCallId: 'call', toolName: name, args: {} }, createPiEventNormalizationState()))
+      .toEqual([{ type: 'tool_use', id: 'call', name, input: {}, providerPayload: { rawName: name } }]);
+  });
+
   it('normalizes text and thinking deltas', () => {
     const state = createPiEventNormalizationState();
     expect(normalizePiRPCEvent({
@@ -129,6 +135,32 @@ describe('Pi event normalization', () => {
     });
   });
 
+  // Pi streams a call inside message_update before it executes; large write/edit arguments take a while.
+  it('announces a streamed tool call at its start and completes its input when the call ends', () => {
+    const state = createPiEventNormalizationState();
+    const update = (assistantMessageEvent: Record<string, unknown>) => normalizePiRPCEvent({ type: 'message_update', assistantMessageEvent }, state);
+
+    expect(update({ type: 'toolcall_start', contentIndex: 1, id: 'tool-1', toolName: 'read' }))
+      .toEqual([{ id: 'tool-1', input: {}, name: 'Read', type: 'tool_use' }]);
+    expect(update({ type: 'toolcall_delta', contentIndex: 1, delta: '{"path":"a' })).toEqual([]);
+    expect(update({ type: 'toolcall_end', contentIndex: 1, toolCall: { type: 'toolCall', id: 'tool-1', name: 'read', arguments: { path: 'a.md' } } }))
+      .toEqual([{ id: 'tool-1', input: { file_path: 'a.md', path: 'a.md' }, name: 'Read', type: 'tool_use' }]);
+    // Execution with the same arguments adds nothing; arguments Pi changed before running replace them.
+    expect(normalizePiRPCEvent({ type: 'tool_execution_start', toolCallId: 'tool-1', toolName: 'read', args: { path: 'a.md' } }, state)).toEqual([]);
+    expect(normalizePiRPCEvent({ type: 'tool_execution_start', toolCallId: 'tool-1', toolName: 'read', args: { path: 'b.md' } }, state))
+      .toEqual([{ id: 'tool-1', input: { file_path: 'b.md', path: 'b.md' }, name: 'Read', type: 'tool_use' }]);
+  });
+
+  // OpenAI-compatible streams can name a call only after its id, and a call such as `ls` may take no arguments.
+  it('names a streamed call whose name arrives after its start', () => {
+    const state = createPiEventNormalizationState();
+    const update = (assistantMessageEvent: Record<string, unknown>) => normalizePiRPCEvent({ type: 'message_update', assistantMessageEvent }, state);
+
+    update({ type: 'toolcall_start', contentIndex: 0, id: 'tool-1', toolName: '' });
+    expect(update({ type: 'toolcall_end', contentIndex: 0, toolCall: { type: 'toolCall', id: 'tool-1', name: 'ls', arguments: {} } }))
+      .toEqual([expect.objectContaining({ id: 'tool-1', name: 'LS', type: 'tool_use' })]);
+  });
+
   it('normalizes Pi RPC toolName and args to shared renderer tool shapes', () => {
     const state = createPiEventNormalizationState();
 
@@ -155,6 +187,61 @@ describe('Pi event normalization', () => {
       name: 'Glob',
       type: 'tool_use',
     }]);
+
+    // Unknown names colliding with Object.prototype stay literal; event names arrive trimmed.
+    expect(normalizePiRPCEvent({
+      args: {},
+      toolCallId: 'tool',
+      toolName: 'constructor',
+      type: 'tool_execution_start',
+    }, state)).toEqual([{
+      id: 'tool',
+      input: {},
+      name: 'constructor',
+      type: 'tool_use',
+    }]);
+
+    expect(normalizePiRPCEvent({
+      args: {},
+      toolCallId: 'spaced-1',
+      toolName: ' Constructor ',
+      type: 'tool_execution_start',
+    }, state)).toEqual([{
+      id: 'spaced-1',
+      input: {},
+      name: 'Constructor',
+      type: 'tool_use',
+    }]);
+
+    expect(normalizePiRPCEvent({
+      isError: false,
+      result: { content: [{ text: 'prototype tool output', type: 'text' }], details: {} },
+      toolCallId: 'tool',
+      toolName: 'constructor',
+      type: 'tool_execution_end',
+    }, state)).toEqual([{
+      content: 'prototype tool output',
+      id: 'tool',
+      isError: false,
+      type: 'tool_result',
+    }]);
+  });
+
+  it.each([
+    ['constructor', 'constructor'],
+    ['__proto__', '__proto__'],
+    ['toString', 'toString'],
+    [' Constructor ', ' Constructor '],
+  ])('keeps unknown tool name %j as its literal primitive string %j', (rawName, expected) => {
+    expect(typeof normalizePiToolName(rawName)).toBe('string');
+    expect(normalizePiToolName(rawName)).toBe(expected);
+  });
+
+  it.each([
+    ['powershell', 'Bash'],
+    ['codemode', 'exec'],
+  ])('retains registered alias %s mapping to %s', (rawName, expected) => {
+    expect(normalizePiToolName(rawName)).toBe(expected);
   });
 
   it('maps Pi web extension tools to shared renderer names', () => {
@@ -241,6 +328,11 @@ describe('Pi event normalization', () => {
     // Peeps' model-facing header is not part of the result.
     expect(custom({ content: '[Peeps automated result — run-1 — answer]\nLine one\nLine two' }))
       .toEqual([{ content: 'Line one\nLine two', type: 'task_notification' }]);
+    // Results that finish together share one notice, each under its own header.
+    expect(custom({
+      content: '[Peeps automated result — run-1 — answer]\nFirst\n\n[Peeps automated result — run-2 — failed]\nSecond',
+      details: { owner: 'parent', results: [{ runId: 'run-1', seq: 1, status: 'answer' }, { runId: 'run-2', seq: 1, status: 'failed' }] },
+    })).toEqual([{ content: 'First\n\nSecond', type: 'task_notification' }]);
     expect(custom({ content: '[Peeps automated result — run-1 — no-answer]' }))
       .toEqual([{ content: '[Peeps automated result — run-1 — no-answer]', type: 'task_notification' }]);
     expect(custom({ content: 'Preface\n[Peeps automated result — run-1 — answer]\nBody' }))

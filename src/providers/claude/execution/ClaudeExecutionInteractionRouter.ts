@@ -3,17 +3,21 @@ import type {
   PermissionResult,
 } from '@anthropic-ai/claude-agent-sdk';
 
+import { t } from '@/i18n/i18n';
+
 import {
   type PendingInteraction,
   PendingInteractionLedger,
-  type ProviderApprovalDecisionOption,
+  type ProviderApprovalChoice,
   type ProviderInteractionDismissReason,
   type ProviderInteractionPort,
+  resolveApprovalChoice,
 } from '../../../core/execution';
 import { getActionDescription } from '../../../core/security/approvalRules';
 import {
   TOOL_ASK_USER_QUESTION,
 } from '../../../core/tools/toolNames';
+import { CLAUDE_SESSION_TOOL_PREFIX } from '../normalization/claudeSessionToolNames';
 
 export interface ClaudeExecutionInteractionDeps {
   readonly interactionPort: ProviderInteractionPort;
@@ -22,18 +26,6 @@ export interface ClaudeExecutionInteractionDeps {
   readonly isToolAllowed: (toolName: string) => boolean;
   readonly onToolBlocked: (toolUseId: string) => void;
 }
-
-const ONE_TIME_DECISION_OPTIONS: readonly ProviderApprovalDecisionOption[] = [
-  { label: 'Deny', value: 'deny', decision: 'deny' },
-  { label: 'Allow once', value: 'allow', decision: 'allow' },
-];
-
-// Claude Code decides what an "Always allow" persists and where; offer it only
-// when the SDK suggested permission updates and permits persistent approval.
-const PERSISTABLE_DECISION_OPTIONS: readonly ProviderApprovalDecisionOption[] = [
-  ...ONE_TIME_DECISION_OPTIONS,
-  { label: 'Always allow', value: 'allow-always', decision: 'allow-always' },
-];
 
 export class ClaudeExecutionInteractionRouter {
   private readonly pending: PendingInteractionLedger;
@@ -47,6 +39,9 @@ export class ClaudeExecutionInteractionRouter {
     input,
     options,
   ): Promise<PermissionResult> => {
+    if (toolName.startsWith(CLAUDE_SESSION_TOOL_PREFIX)) {
+      return { behavior: 'allow', updatedInput: input };
+    }
     if (!this.deps.isToolAllowed(toolName)) {
       return {
         behavior: 'deny',
@@ -111,6 +106,17 @@ export class ClaudeExecutionInteractionRouter {
       }
 
       const canPersistApproval = !options.suppressAlwaysAllowRule && Boolean(options.suggestions?.length);
+      const choices: ProviderApprovalChoice<'deny' | 'allow' | 'allow-always'>[] = [
+        { option: { label: t('chat.approval.deny'), value: 'deny', decision: 'deny' }, reply: 'deny' },
+        { option: { label: t('chat.approval.allowOnce'), value: 'allow', decision: 'allow' }, reply: 'allow' },
+      ];
+      // Claude Code owns how suggested permission updates are persisted.
+      if (canPersistApproval) {
+        choices.push({
+          option: { label: t('chat.approval.alwaysAllow'), value: 'allow-always', decision: 'allow-always' },
+          reply: 'allow-always',
+        });
+      }
       const response = await this.deps.interactionPort.requestApproval({
         ...identity,
         kind: 'approval',
@@ -119,28 +125,26 @@ export class ClaudeExecutionInteractionRouter {
         description: getActionDescription(toolName, input),
         decisionReason: options.decisionReason,
         blockedPath: options.blockedPath,
-        decisionOptions: canPersistApproval
-          ? PERSISTABLE_DECISION_OPTIONS
-          : ONE_TIME_DECISION_OPTIONS,
+        decisionOptions: choices.map(choice => choice.option),
       }, options.signal);
       this.#assertCurrentResponse(pending, response.interactionId);
       dismissReason = 'resolved';
-      const decision = response.decision;
-      if (decision === 'cancel') {
+      if (response.value === null) {
         return {
           behavior: 'deny',
           message: 'User interrupted.',
           interrupt: true,
         };
       }
-      if (decision === 'allow' || (decision === 'allow-always' && !canPersistApproval)) {
+      const reply = resolveApprovalChoice(choices, response.value);
+      if (reply === 'allow') {
         return {
           behavior: 'allow',
           updatedInput: input,
           decisionClassification: 'user_temporary',
         };
       }
-      if (decision === 'allow-always') {
+      if (reply === 'allow-always') {
         return {
           behavior: 'allow',
           updatedInput: input,

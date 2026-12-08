@@ -3,13 +3,13 @@ import { Notice } from 'obsidian';
 
 import { detectSideChatCommand } from '@/core/commands/builtInCommands';
 import type { ProviderExecutionContext } from '@/core/execution';
-import { getRuntimeEnvironmentVariables } from '@/core/providers/providerEnvironment';
+import { createProviderHistoryPathContext } from '@/core/providers/historyPathContext';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
 import type { ImageAttachment } from '@/core/types';
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
-import { getChatSettingsSnapshot } from '@/features/chat/ChatSettings';
 import type { ComposerDraftController } from '@/features/chat/composer/ComposerDraftController';
 import type { ForkSourceUnavailableReason } from '@/features/chat/conversation/forkSourceTypes';
+import { resolveSessionInstructions } from '@/features/chat/execution/projectInstructions';
 import { SideChatCommandSubmission } from '@/features/chat/side-chat/SideChatCommandSubmission';
 import { SideChatPanel } from '@/features/chat/side-chat/SideChatPanel';
 import { SideChatRuntime } from '@/features/chat/side-chat/SideChatRuntime';
@@ -19,47 +19,70 @@ import {
   type SideChatSettingsProjection,
   type SideChatSource,
 } from '@/features/chat/side-chat/SideChatTypes';
+import type { FullHeightLease } from '@/features/chat/state/FullHeightLease';
 import { t } from '@/i18n/i18n';
 import type { ComposerInputElement } from '@/shared/composer-dropdown/types';
 import { getVaultPath } from '@/utils/path';
 
 export interface SideChatControllerDeps {
   readonly plugin: ChatFeatureHost;
-  readonly component: Component;
-  /** Composer root that carries the joined side border while expanded. */
-  readonly composerEl: HTMLElement;
-  readonly inputWrapperEl: HTMLElement;
-  readonly getInputEl: () => ComposerInputElement;
-  readonly drafts: ComposerDraftController;
+  readonly drafts: Pick<ComposerDraftController, 'capture' | 'consume' | 'restore' | 'changeDestination'>;
   readonly parent: SideChatParent;
   readonly onDestinationChanged: () => void;
   readonly onStatusChanged?: () => void;
+  readonly onSettingsChanged?: () => void;
+}
+
+export interface SideChatControllerPresentation {
+  readonly component: Component;
+  readonly composerEl: HTMLElement;
+  readonly inputWrapperEl: HTMLElement;
+  readonly getInputEl: () => ComposerInputElement;
+  /** The tab's lower surfaces: one open at a time, one at full height. */
+  readonly fullHeight: FullHeightLease;
 }
 
 /**
  * Per-main-conversation owner of at most one temporary side chat.
  *
  * Panel expansion alone derives the composer destination; there is no separate
- * selector. Side state lives in memory and is disposed with the parent runtime
- * or a committed replacement of its main conversation.
+ * selector. Side state lives in memory and is disposed with the parent runtime.
  */
 export class SideChatController {
+  #presentation: SideChatControllerPresentation | null = null;
   #panel: SideChatPanel | null = null;
   #runtime: SideChatRuntime | null = null;
   #collapsedHost: HTMLElement | null = null;
-  #boundConversationId: string | null = null;
   #mainPlaceholder: string | null = null;
   #startSequence = 0;
-  #starting = false;
+  /** The start that owns the side chat until it settles; discard or shutdown supersede it at once. */
+  #startingSequence: number | null = null;
   #startingCommand: SideChatCommandSubmission | null = null;
   #pendingStart: Promise<boolean> | null = null;
   #previewActive = false;
   #disposed = false;
+  #disposal: Promise<void> | null = null;
 
   constructor(private readonly deps: SideChatControllerDeps) {}
 
-  get hasSideChat(): boolean {
-    return this.#runtime !== null || this.#starting;
+  attachPresentation(presentation: SideChatControllerPresentation): void {
+    if (this.#presentation) throw new Error('Side chat controller already attached');
+    this.#presentation = presentation;
+    if (this.#runtime) {
+      this.#mountPanel();
+      this.#setExpanded(false);
+    }
+  }
+
+  detachPresentation(): void {
+    this.deps.drafts.changeDestination(() => {
+      this.#runtime?.detachPresentation();
+      this.#teardownPanel();
+      this.#applyDestinationPresentation('main');
+    });
+    this.#collapsedHost = null;
+    this.#mainPlaceholder = null;
+    this.#presentation = null;
   }
 
   get isExpanded(): boolean {
@@ -69,6 +92,12 @@ export class SideChatController {
   /** Expanded means Side; collapsed or absent means Main. */
   get destination(): SideChatDestination {
     return this.#runtime !== null && this.isExpanded ? 'side' : 'main';
+  }
+
+  get isWorking(): boolean { return this.#isStarting || (this.#runtime?.isWorking ?? false); }
+
+  get #isStarting(): boolean {
+    return this.#startingSequence !== null && this.#startingSequence === this.#startSequence;
   }
 
   get runtime(): SideChatRuntime | null {
@@ -83,10 +112,10 @@ export class SideChatController {
   /** Draft-only colour preview; it never captures a source or starts work. */
   handleComposerInput(): void {
     const isPreview = this.destination === 'main'
-      && detectSideChatCommand(this.deps.getInputEl().value) !== null;
+      && detectSideChatCommand(this.#presentation?.getInputEl().value ?? '') !== null;
     if (isPreview === this.#previewActive) return;
     this.#previewActive = isPreview;
-    this.deps.inputWrapperEl.toggleClass('claudian-input-side-chat-preview', isPreview);
+    this.#presentation?.inputWrapperEl.toggleClass('claudian-input-side-chat-preview', isPreview);
   }
 
   /**
@@ -107,7 +136,7 @@ export class SideChatController {
       return false;
     }
     if (this.#disposed) return false;
-    if (this.#starting && !this.#runtime) {
+    if (this.#isStarting && !this.#runtime) {
       new Notice(t('chat.sideChat.alreadyExists'));
       return false;
     }
@@ -178,7 +207,7 @@ export class SideChatController {
   }
 
   async discard(): Promise<void> {
-    if (!this.#runtime && !this.#panel && !this.#starting) return;
+    if (!this.#runtime && !this.#panel && !this.#isStarting) return;
     this.#startSequence += 1;
     this.#startingCommand?.cancel();
     const pendingStart = this.#pendingStart;
@@ -186,7 +215,6 @@ export class SideChatController {
     const runtime = this.#runtime;
     const removePanel = () => {
       this.#runtime = null;
-      this.#boundConversationId = null;
       this.#teardownPanel();
       this.#applyDestinationPresentation('main');
     };
@@ -200,13 +228,6 @@ export class SideChatController {
     }
   }
 
-  /** Disposes the child when its bound main conversation is replaced. */
-  handleConversationChanged(conversationId: string | null): void {
-    if (!this.#runtime && !this.#starting) return;
-    if (this.#boundConversationId === conversationId) return;
-    void this.discard();
-  }
-
   setTabActive(active: boolean): void {
     this.#runtime?.setTabActive(active);
   }
@@ -215,11 +236,20 @@ export class SideChatController {
     this.#runtime?.updateSettings(patch);
   }
 
-  async dispose(): Promise<void> {
+  beginShutdown(): void {
     if (this.#disposed) return;
     this.#disposed = true;
     this.#startSequence += 1;
     this.#startingCommand?.cancel();
+    this.#runtime?.beginShutdown();
+  }
+
+  dispose(): Promise<void> {
+    this.beginShutdown();
+    return this.#disposal ??= this.#disposeOnce();
+  }
+
+  async #disposeOnce(): Promise<void> {
     const runtime = this.#runtime;
     this.#runtime = null;
     this.#teardownPanel();
@@ -231,8 +261,8 @@ export class SideChatController {
   ): Promise<boolean> {
     const parent = this.deps.parent;
     const sequence = ++this.#startSequence;
-    this.#starting = true;
-    this.#boundConversationId = parent.conversationId;
+    this.#startingSequence = sequence;
+    this.deps.onStatusChanged?.();
     let transferred = false;
     try {
       const capture = await parent.captureForkSource();
@@ -253,10 +283,10 @@ export class SideChatController {
         resumeAt: capture.context.resumeAt,
         selectedModel: capture.context.sourceSelectedModel,
         sessionId: capture.context.sourceSessionId,
+        sessionInstructions: resolveSessionInstructions(this.deps.plugin.projects, capture.context),
       };
 
-      this.#boundConversationId = source.conversationId;
-      this.deps.drafts.changeDestination(() => this.#mountPanel(source));
+      this.deps.drafts.changeDestination(() => this.#createRuntime(source));
       this.deps.onDestinationChanged();
       transferred = true;
       await this.#runtime!.submit(command);
@@ -271,36 +301,38 @@ export class SideChatController {
         command.cancel();
         await command.settled;
       }
-      this.#starting = false;
+      if (this.#startingSequence === sequence) this.#startingSequence = null;
+      this.deps.onStatusChanged?.();
     }
   }
 
   #assertForkSourceCurrent(source: SideChatSource): void {
     const parent = this.deps.parent;
-    const fullSession = ProviderRegistry.getCapabilities(source.providerId, source.providerState).forkMode === 'full-session';
-    if (!parent.isLive
-      || parent.conversationId !== source.conversationId
-      || (fullSession && (parent.isStreaming || parent.lastMessageId !== source.messages.at(-1)?.id))) {
-      throw new Error('The source conversation changed. Discard this side chat and start a new one.');
-    }
+    if (parent.isLive && parent.conversationId === source.conversationId
+      && parent.isForkPointCurrent(source.messages.at(-1)?.id)) return;
+    throw new Error(t('chat.sideChat.sourceChanged'));
   }
 
-  #mountPanel(source: SideChatSource): void {
-    const panel = new SideChatPanel(this.deps.composerEl, {
+  #mountPanel(): void {
+    const presentation = this.#presentation;
+    const runtime = this.#runtime;
+    if (!presentation || !runtime) return;
+    const panel = new SideChatPanel(presentation.composerEl, {
       onCollapse: () => this.collapse(),
       onDiscard: () => { void this.discard(); },
       onExpand: () => this.expand(),
-    });
-    this.deps.composerEl.insertBefore(panel.rootEl, this.deps.composerEl.firstChild);
+    }, presentation.fullHeight);
+    presentation.composerEl.insertBefore(panel.rootEl, presentation.composerEl.firstChild);
     this.#panel = panel;
     panel.setCollapsedHost(this.#collapsedHost);
+    runtime.attachPresentation({ component: presentation.component, messagesEl: panel.messagesEl, getPromptParentEl: () => panel.promptsEl });
+    this.#applyDestinationPresentation('side');
+    this.#refreshPanel();
+  }
 
+  #createRuntime(source: SideChatSource): void {
     const vaultPath = getVaultPath(this.deps.plugin.app);
-    const settingsSnapshot = getChatSettingsSnapshot(
-      this.deps.plugin.settings,
-      source.providerId,
-      source.selectedModel,
-    );
+    const settingsSnapshot = this.deps.parent.getSettings();
     const runtime = new SideChatRuntime({
       buildChildResumeState: async () => {
         this.#assertForkSourceCurrent(source);
@@ -311,28 +343,17 @@ export class SideChatController {
             source.resumeAt,
             source.providerState,
             vaultPath,
-            {
-              environment: {
-                ...process.env,
-                ...getRuntimeEnvironmentVariables(this.deps.plugin.settings, source.providerId),
-              },
-              hostPlatform: process.platform,
-              settings: this.deps.plugin.settings,
-              vaultPath,
-            },
-            { lifecycle: 'ephemeral' },
+            createProviderHistoryPathContext(this.deps.plugin.settings, source.providerId, vaultPath),
           );
         this.#assertForkSourceCurrent(source);
         return state;
       },
-      component: this.deps.component,
-      getPromptParentEl: () => panel.promptsEl,
       lifecycleRegistry: this.deps.plugin.providerHost.executionLifecycleRegistry,
-      messagesEl: panel.messagesEl,
       onError: error => {
         new Notice(error instanceof Error ? error.message : 'Side chat execution failed.');
       },
       onStatusChanged: () => this.#refreshPanel(),
+      onSettingsChanged: () => this.deps.onSettingsChanged?.(),
       plugin: this.deps.plugin,
       resolveBackend: providerId => ProviderRegistry.createExecutionBackend(
         this.deps.plugin.providerHost,
@@ -345,20 +366,19 @@ export class SideChatController {
         serviceTier: settingsSnapshot.serviceTier,
       },
       source,
-      vaultWorkingDirectory: vaultPath ?? '.',
+      workingDirectory: vaultPath ?? '.',
     });
     this.#runtime = runtime;
-    // The panel is created expanded, so Side becomes the destination immediately.
-    this.#applyDestinationPresentation('side');
+    this.#mountPanel();
     this.#refreshPanel();
   }
 
   #teardownPanel(): void {
-    this.deps.composerEl.removeClass('claudian-side-chat-prompt');
+    this.#presentation?.composerEl.removeClass('claudian-side-chat-prompt');
     this.#panel?.destroy();
     this.#panel = null;
     this.#previewActive = false;
-    this.deps.inputWrapperEl.removeClass('claudian-input-side-chat-preview');
+    this.#presentation?.inputWrapperEl.removeClass('claudian-input-side-chat-preview');
   }
 
   #setExpanded(expanded: boolean): void {
@@ -375,12 +395,13 @@ export class SideChatController {
   #applyDestinationPresentation(destination: SideChatDestination): void {
     const isSide = destination === 'side';
     this.#runtime?.setPromptActive(isSide);
-    this.deps.composerEl.toggleClass('claudian-side-chat-expanded', isSide);
+    this.#presentation?.composerEl.toggleClass('claudian-side-chat-expanded', isSide);
     this.#syncPromptPresentation();
     this.#previewActive = false;
-    this.deps.inputWrapperEl.removeClass('claudian-input-side-chat-preview');
+    this.#presentation?.inputWrapperEl.removeClass('claudian-input-side-chat-preview');
 
-    const inputEl = this.deps.getInputEl();
+    const inputEl = this.#presentation?.getInputEl();
+    if (!inputEl) return;
     if (isSide) {
       this.#mainPlaceholder ??= inputEl.placeholder;
       inputEl.placeholder = t('chat.sideChat.placeholder');
@@ -392,7 +413,7 @@ export class SideChatController {
   }
 
   #syncPromptPresentation(): void {
-    this.deps.composerEl.toggleClass('claudian-side-chat-prompt',
+    this.#presentation?.composerEl.toggleClass('claudian-side-chat-prompt',
       this.isExpanded && this.#runtime?.state.attention?.kind === 'action-required');
   }
 
@@ -400,8 +421,7 @@ export class SideChatController {
     this.#syncPromptPresentation();
     const runtime = this.#runtime;
     const panel = this.#panel;
-    if (!runtime || !panel) return;
-    panel.update(runtime.status, {
+    if (runtime && panel) panel.update(runtime.status, {
       queuedCount: runtime.queuedCount,
       title: runtime.title,
       error: runtime.lastError,
@@ -425,8 +445,6 @@ function describeUnavailable(reason: ForkSourceUnavailableReason): string {
     case 'no-messages':
     case 'no-checkpoint':
       return t('chat.sideChat.unavailableNoCheckpoint');
-    case 'not-latest-reply':
-      return 'This provider can fork only from the latest reply.';
     case 'no-session':
       return t('chat.sideChat.unavailableNoSession');
   }

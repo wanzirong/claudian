@@ -1,6 +1,6 @@
 import type { ChatMessage } from '@/core/types';
 import type { ImageContextManager } from '@/features/chat/composer/ImageContextManager';
-import { appendMarkdownSnippet } from '@/features/chat/composer/markdownSnippet';
+import { appendRawDraftSuffix } from '@/features/chat/utils/draftText';
 import type { ComposerInputElement } from '@/shared/composer-dropdown/types';
 
 export type ComposerDestination = 'main' | 'side';
@@ -8,6 +8,7 @@ export interface ComposerDraft {
   readonly content: string;
   readonly images: NonNullable<ChatMessage['images']>;
 }
+export type ComposerDrafts = Readonly<Record<ComposerDestination, ComposerDraft>>;
 
 /** Owns visible and parked drafts. Destination is always derived from presentation. */
 export class ComposerDraftController {
@@ -40,7 +41,7 @@ export class ComposerDraftController {
     options: { merge?: boolean; focus?: boolean; notify?: boolean } = {}): void {
     const existing = options.merge ? this.capture(destination) : { content: '', images: [] };
     const next = {
-      content: existing.content.trim() ? appendMarkdownSnippet(draft.content, existing.content.trim()) : draft.content,
+      content: appendRawDraftSuffix(draft.content, existing.content),
       images: [...(draft.images ?? []), ...existing.images],
     };
     this.parked[destination] = next;

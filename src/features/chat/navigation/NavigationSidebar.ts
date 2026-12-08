@@ -1,13 +1,14 @@
 import { setIcon } from 'obsidian';
 
+import type { NavigationScrollIntent } from '@/features/chat/rendering/TranscriptFollow';
 import {
   cancelScheduledAnimationFrame,
   scheduleAnimationFrame,
   type ScheduledAnimationFrame,
 } from '@/features/chat/utils/animationFrame';
-import { formatConversationDirectoryTitle } from '@/features/chat/utils/conversationDirectoryTitle';
-
-type NavigationScrollIntent = 'away' | 'bottom';
+import { type ConversationDirectoryEntry, getRenderedConversationDirectory } from '@/features/chat/utils/conversationDirectoryTitle';
+import { bindToOwnerDocument } from '@/features/chat/utils/ownerDocument';
+import { t } from '@/i18n/i18n';
 
 /**
  * Floating sidebar for navigating chat history.
@@ -22,8 +23,12 @@ export class NavigationSidebar {
   private bottomBtn!: HTMLButtonElement;
   private tocPopover: HTMLElement | null = null;
   private scrollHandler: () => void = () => {};
-  private outsideClickHandler: ((event: MouseEvent) => void) | null = null;
+  private unbindOutsideClick: (() => void) | null = null;
+  /** Direct transcript children only: prompts are direct children, and reply rendering stays unobserved. */
   private mutationObserver: MutationObserver | null = null;
+  private titleObserver: MutationObserver | null = null;
+  /** Each direct child's size, so growth inside a message updates visibility without observing its subtree. */
+  private contentResizeObserver: ResizeObserver | null = null;
   private pendingVisibilityFrame: ScheduledAnimationFrame | null = null;
   private isVisible: boolean | null = null;
   private onScrollIntent: ((intent: NavigationScrollIntent) => void) | null = null;
@@ -31,17 +36,19 @@ export class NavigationSidebar {
   constructor(
     private parentEl: HTMLElement,
     private messagesEl: HTMLElement,
+    /** Includes unrendered prompts; choosing an entry reveals only the needed transcript window. */
+    private readonly getDirectoryEntries?: () => readonly ConversationDirectoryEntry[],
   ) {
     this.container = this.parentEl.createDiv({ cls: 'claudian-nav-sidebar' });
 
     try {
       // Create buttons
-      this.topBtn = this.#createButton('claudian-nav-btn-top', 'chevrons-up', 'Scroll to top');
-      this.prevBtn = this.#createButton('claudian-nav-btn-prev', 'chevron-up', 'Previous message');
-      this.tocBtn = this.#createButton('claudian-nav-btn-toc', 'list-tree', 'Conversation directory');
+      this.topBtn = this.#createButton('claudian-nav-btn-top', 'chevrons-up', t('chat.navigation.scrollToTop'));
+      this.prevBtn = this.#createButton('claudian-nav-btn-prev', 'chevron-up', t('chat.navigation.previousMessage'));
+      this.tocBtn = this.#createButton('claudian-nav-btn-toc', 'list-tree', t('chat.navigation.directory'));
       this.tocBtn.setAttribute('aria-expanded', 'false');
-      this.nextBtn = this.#createButton('claudian-nav-btn-next', 'chevron-down', 'Next message');
-      this.bottomBtn = this.#createButton('claudian-nav-btn-bottom', 'chevrons-down', 'Scroll to bottom');
+      this.nextBtn = this.#createButton('claudian-nav-btn-next', 'chevron-down', t('chat.navigation.nextMessage'));
+      this.bottomBtn = this.#createButton('claudian-nav-btn-bottom', 'chevrons-down', t('chat.navigation.scrollToBottom'));
 
       this.#setupEventListeners();
       this.#applyVisibility();
@@ -76,20 +83,14 @@ export class NavigationSidebar {
       this.messagesEl.scrollTo({ top: this.messagesEl.scrollHeight, behavior: 'smooth' });
     });
 
-    this.prevBtn.addEventListener('click', () => {
-      this.onScrollIntent?.('away');
-      this.#scrollToMessage('prev');
-    });
-    this.nextBtn.addEventListener('click', () => {
-      this.onScrollIntent?.('away');
-      this.#scrollToMessage('next');
-    });
+    this.prevBtn.addEventListener('click', () => this.#scrollToMessage('prev'));
+    this.nextBtn.addEventListener('click', () => this.#scrollToMessage('next'));
     this.tocBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       this.#toggleDirectory();
     });
 
-    this.outsideClickHandler = (event: MouseEvent) => {
+    const outsideClickHandler = (event: MouseEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
       const containerContainsTarget = typeof this.container.contains === 'function'
@@ -100,21 +101,49 @@ export class NavigationSidebar {
         this.#closeDirectory();
       }
     };
-    this.parentEl.ownerDocument?.addEventListener?.('click', this.outsideClickHandler);
+    // Zen can move the transcript and this sidebar into a pop-out window.
+    this.unbindOutsideClick = bindToOwnerDocument(this.parentEl, (doc) => {
+      doc.addEventListener('click', outsideClickHandler);
+      return () => doc.removeEventListener('click', outsideClickHandler);
+    });
+
+    const ResizeObserverConstructor = this.messagesEl.ownerDocument.defaultView?.ResizeObserver;
+    if (typeof ResizeObserverConstructor === 'function') {
+      this.contentResizeObserver = new ResizeObserverConstructor(() => this.updateVisibility());
+      for (const child of Array.from(this.messagesEl.children)) this.contentResizeObserver.observe(child);
+    }
 
     if (typeof MutationObserver !== 'undefined') {
       this.mutationObserver = new MutationObserver((mutations) => {
+        this.#observeChildSizes(mutations);
         this.updateVisibility();
         if (this.#shouldRefreshDirectory(mutations)) {
           this.#refreshOpenDirectory();
         }
       });
-      this.mutationObserver.observe(this.messagesEl, {
-        childList: true,
+      this.mutationObserver.observe(this.messagesEl, { childList: true });
+      // The attribute filter keeps this subtree observer silent while replies render.
+      this.titleObserver = new MutationObserver((mutations) => {
+        if (this.#shouldRefreshDirectory(mutations)) this.#refreshOpenDirectory();
+      });
+      this.titleObserver.observe(this.messagesEl, {
         subtree: true,
         attributes: true,
         attributeFilter: ['data-toc-title'],
       });
+    }
+  }
+
+  #observeChildSizes(mutations: MutationRecord[]): void {
+    const observer = this.contentResizeObserver;
+    if (!observer) return;
+    for (const mutation of mutations) {
+      for (const node of Array.from(mutation.removedNodes)) {
+        if (node.nodeType === Node.ELEMENT_NODE) observer.unobserve(node as Element);
+      }
+      for (const node of Array.from(mutation.addedNodes)) {
+        if (node.nodeType === Node.ELEMENT_NODE && node.parentNode === this.messagesEl) observer.observe(node as Element);
+      }
     }
   }
 
@@ -137,23 +166,6 @@ export class NavigationSidebar {
     if (this.isVisible === isScrollable) return;
     this.isVisible = isScrollable;
     this.container.classList.toggle('visible', isScrollable);
-  }
-
-  #getDirectoryEntries(): Array<{ el: HTMLElement; title: string }> {
-    return Array.from(this.messagesEl.querySelectorAll<HTMLElement>('.claudian-message-user, [data-role="user"]'))
-      .map(el => ({
-        el,
-        title: this.#getDirectoryTitle(el),
-      }))
-      .filter((entry): entry is { el: HTMLElement; title: string } => entry.title.length > 0);
-  }
-
-  #getDirectoryTitle(el: HTMLElement): string {
-    const explicitTitle = (el.getAttribute('data-toc-title') ?? '').trim();
-    if (explicitTitle) return explicitTitle;
-
-    const contentEl = el.querySelector<HTMLElement>('.claudian-message-content');
-    return formatConversationDirectoryTitle(contentEl?.textContent ?? el.textContent ?? '');
   }
 
   #shouldRefreshDirectory(mutations: MutationRecord[]): boolean {
@@ -189,6 +201,13 @@ export class NavigationSidebar {
       || candidate.getAttribute?.('data-role') === 'user';
   }
 
+  /** The view's host key scope dismisses this disclosure before a turn can be stopped. */
+  handleEscape(): boolean {
+    if (!this.tocPopover) return false;
+    this.#closeDirectory(true);
+    return true;
+  }
+
   #toggleDirectory(): void {
     if (this.tocPopover) {
       this.#closeDirectory();
@@ -198,17 +217,23 @@ export class NavigationSidebar {
   }
 
   #openDirectory(): void {
-    const entries = this.#getDirectoryEntries();
+    const entries = this.getDirectoryEntries?.() ?? getRenderedConversationDirectory(this.messagesEl);
     this.#closeDirectory();
     this.tocBtn.setAttribute('aria-expanded', 'true');
     this.tocPopover = this.parentEl.createDiv({ cls: 'claudian-nav-toc-popover' });
-    this.tocPopover.createDiv({ cls: 'claudian-nav-toc-title', text: 'Conversation directory' });
+    this.tocPopover.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.#closeDirectory(true);
+    });
+    this.tocPopover.createDiv({ cls: 'claudian-nav-toc-title', text: t('chat.navigation.directory') });
     const listEl = this.tocPopover.createDiv({ cls: 'claudian-nav-toc-list' });
 
     if (entries.length === 0) {
       listEl.createDiv({
         cls: 'claudian-nav-toc-empty',
-        text: 'No user prompts in this conversation',
+        text: t('chat.navigation.emptyDirectory'),
       });
       return;
     }
@@ -221,8 +246,9 @@ export class NavigationSidebar {
       });
       itemEl.addEventListener('click', () => {
         this.onScrollIntent?.('away');
-        this.#scrollToElement(entry.el);
-        this.#closeDirectory();
+        const element = entry.reveal();
+        if (element) this.#scrollToElement(element);
+        this.#closeDirectory(true);
       });
     });
   }
@@ -232,11 +258,12 @@ export class NavigationSidebar {
     this.#openDirectory();
   }
 
-  #closeDirectory(): void {
+  #closeDirectory(restoreFocus = false): void {
     this.tocPopover?.remove();
     this.tocPopover = null;
     // Construction can fail before the toggle exists; destroy() still closes the directory.
     this.tocBtn?.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) this.tocBtn?.focus();
   }
 
   #scrollToElement(el: HTMLElement): void {
@@ -256,28 +283,21 @@ export class NavigationSidebar {
 
     const scrollTop = this.messagesEl.scrollTop;
     const threshold = 30;
-
-    if (direction === 'prev') {
-      // Find the last message strictly above the current scroll position
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i].offsetTop < scrollTop - threshold) {
-          this.#scrollToElement(messages[i]);
-          return;
-        }
-      }
-      // Already at or above the first message — scroll to top
-      this.messagesEl.scrollTo({ top: 0, behavior: 'smooth' });
-    } else {
-      // Find the first message strictly below the current scroll position
-      for (let i = 0; i < messages.length; i++) {
-        if (messages[i].offsetTop > scrollTop + threshold) {
-          this.#scrollToElement(messages[i]);
-          return;
-        }
-      }
-      // Already at or past the last message — scroll to bottom
-      this.messagesEl.scrollTo({ top: this.messagesEl.scrollHeight, behavior: 'smooth' });
+    const target = direction === 'prev'
+      // The last message strictly above the current scroll position
+      ? [...messages].reverse().find(message => message.offsetTop < scrollTop - threshold)
+      // The first message strictly below the current scroll position
+      : messages.find(message => message.offsetTop > scrollTop + threshold);
+    if (target) {
+      this.onScrollIntent?.('away');
+      this.#scrollToElement(target);
+      return;
     }
+    // Already past the last prompt in that direction: go to the transcript's edge, which for
+    // the bottom resumes following.
+    const toBottom = direction === 'next';
+    this.onScrollIntent?.(toBottom ? 'bottom' : 'away');
+    this.messagesEl.scrollTo({ top: toBottom ? this.messagesEl.scrollHeight : 0, behavior: 'smooth' });
   }
 
   setOnScrollIntent(callback: ((intent: NavigationScrollIntent) => void) | null): void {
@@ -290,12 +310,14 @@ export class NavigationSidebar {
       this.pendingVisibilityFrame = null;
     }
     this.#closeDirectory();
-    if (this.outsideClickHandler) {
-      this.parentEl.ownerDocument?.removeEventListener?.('click', this.outsideClickHandler);
-      this.outsideClickHandler = null;
-    }
+    this.unbindOutsideClick?.();
+    this.unbindOutsideClick = null;
     this.mutationObserver?.disconnect();
     this.mutationObserver = null;
+    this.titleObserver?.disconnect();
+    this.titleObserver = null;
+    this.contentResizeObserver?.disconnect();
+    this.contentResizeObserver = null;
     this.onScrollIntent = null;
     this.messagesEl.removeEventListener('scroll', this.scrollHandler);
     this.container.remove();

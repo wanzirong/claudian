@@ -1,9 +1,11 @@
 import { parseApplyPatchDiffs, parseFileUpdateChangeDiffs } from '@/core/tools/toolDiff';
 import type { ToolCallInfo } from '@/core/types';
 import type { DiffStats } from '@/core/types/diff';
-import { renderDiffContent, renderDiffStats } from '@/features/chat/rendering/tools/DiffRenderer';
+import { createDiffRowAllowance, renderDiffContent, renderDiffStats } from '@/features/chat/rendering/tools/DiffRenderer';
 import { fileNameOnly, renderEmptyResult, renderLinesExpanded } from '@/features/chat/rendering/tools/toolContentPrimitives';
 import { setToolStatus } from '@/features/chat/rendering/tools/toolStatus';
+import { t } from '@/i18n/i18n';
+import { createInlineDiffBudget, type InlineDiffBudget } from '@/utils/inlineLineDiff';
 
 type ApplyPatchFileDiffs = ReturnType<typeof parseApplyPatchDiffs>;
 
@@ -22,15 +24,22 @@ export function getApplyPatchSummary(input: Record<string, unknown>): string {
     : [];
 
   const files = [...new Set([...patchFiles, ...changeFiles])];
-  if (files.length === 0) return patchText ? 'patch' : '';
+  if (files.length === 0) return patchText ? t('chat.tools.patch') : '';
   if (files.length === 1) return fileNameOnly(files[0]);
-  return `${files.length} files`;
+  return t('chat.tools.files', { count: files.length });
 }
 
+/** Parsed diffs per input snapshot (refined input arrives as a new object); the card's status and body both read them on every update. */
+const fileDiffsByInput = new WeakMap<Record<string, unknown>, ApplyPatchFileDiffs>();
+
 function getApplyPatchFileDiffs(input: Record<string, unknown>): ApplyPatchFileDiffs {
+  const cached = fileDiffsByInput.get(input);
+  if (cached) return cached;
   const patchText = typeof input.patch === 'string' ? input.patch : '';
   const parsedDiffs = patchText ? parseApplyPatchDiffs(patchText) : [];
-  return parsedDiffs.length > 0 ? parsedDiffs : parseFileUpdateChangeDiffs(input.changes);
+  const fileDiffs = parsedDiffs.length > 0 ? parsedDiffs : parseFileUpdateChangeDiffs(input.changes);
+  fileDiffsByInput.set(input, fileDiffs);
+  return fileDiffs;
 }
 
 function getApplyPatchDiffStats(input: Record<string, unknown>): DiffStats | undefined {
@@ -59,7 +68,7 @@ export function setApplyPatchStatus(statusEl: HTMLElement, toolCall: ToolCallInf
 
   statusEl.className = 'claudian-tool-status claudian-write-edit-stats';
   statusEl.empty();
-  statusEl.setAttribute('aria-label', `Changes: +${stats.added} -${stats.removed}`);
+  statusEl.setAttribute('aria-label', t('chat.tools.changes', { added: stats.added, removed: stats.removed }));
   renderDiffStats(statusEl, stats);
 }
 
@@ -71,23 +80,34 @@ function readMoveTarget(kind: unknown): string | undefined {
   return typeof record.move_path === 'string' ? record.move_path : undefined;
 }
 
-function renderApplyPatchDiffSections(container: HTMLElement, fileDiffs: ApplyPatchFileDiffs): void {
+function renderApplyPatchDiffSections(
+  container: HTMLElement,
+  fileDiffs: ApplyPatchFileDiffs,
+  inlineDiffBudget: InlineDiffBudget,
+): void {
+  const rowAllowance = createDiffRowAllowance();
   for (const fileDiff of fileDiffs) {
-    const sectionEl = container.createDiv({ cls: 'claudian-tool-patch-section' });
+    const path = fileDiff.movedTo ? `${fileDiff.filePath} -> ${fileDiff.movedTo}` : fileDiff.filePath;
+    const sectionEl = container.createDiv({
+      cls: 'claudian-tool-patch-section',
+      attr: { role: 'group', 'aria-label': path },
+    });
+    sectionEl.createDiv({ cls: 'claudian-tool-line', text: path });
 
     if (fileDiff.operation === 'delete' && fileDiff.diffLines.length === 0) {
-      renderEmptyResult(sectionEl, 'File deleted');
+      renderEmptyResult(sectionEl, t('chat.tools.fileDeleted'));
       continue;
     }
 
     if (fileDiff.diffLines.length === 0) {
-      renderEmptyResult(sectionEl, 'No textual diff available');
+      renderEmptyResult(sectionEl, t('chat.tools.noTextDiff'));
       continue;
     }
 
     const diffRow = sectionEl.createDiv({ cls: 'claudian-write-edit-diff-row' });
     const diffEl = diffRow.createDiv({ cls: 'claudian-write-edit-diff' });
-    renderDiffContent(diffEl, fileDiff.diffLines);
+    // The body container persists across the card's rerenders; each file keeps its own revealed rows.
+    renderDiffContent(diffEl, fileDiff.diffLines, 3, inlineDiffBudget, { scope: container, key: path }, rowAllowance);
   }
 }
 
@@ -95,6 +115,7 @@ export function renderApplyPatchExpanded(
   container: HTMLElement,
   input: Record<string, unknown>,
   result: string | undefined,
+  inlineDiffBudget: InlineDiffBudget = createInlineDiffBudget(),
 ): void {
   const patchText = typeof input.patch === 'string' ? input.patch : '';
   const parsedDiffs = getApplyPatchFileDiffs(input);
@@ -104,7 +125,7 @@ export function renderApplyPatchExpanded(
   }
 
   if (parsedDiffs.length > 0) {
-    renderApplyPatchDiffSections(container, parsedDiffs);
+    renderApplyPatchDiffSections(container, parsedDiffs, inlineDiffBudget);
     return;
   }
 

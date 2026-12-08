@@ -1,4 +1,4 @@
-import type { App, TFile } from 'obsidian';
+import { App, type TFile } from 'obsidian';
 
 import { VaultFileCache } from '@/shared/mention/VaultMentionCache';
 
@@ -12,37 +12,42 @@ describe('VaultFileCache', () => {
       { path: 'note2.md', name: 'note2.md' } as TFile,
     ];
 
-    mockApp = {
-      vault: {
-        getFiles: jest.fn().mockReturnValue(mockFiles),
-      },
-    } as any;
+    mockApp = new App();
+    Object.assign(mockApp.vault, {
+        getFiles: vi.fn().mockReturnValue(mockFiles),
+    });
   });
 
   describe('getFiles', () => {
-    it('should return stale files if reload fails', () => {
-      const getFiles = jest
-        .fn()
+    it('returns stale files while a reload fails and retries it on the next read', () => {
+      const created = { path: 'created.md', name: 'created.md' } as TFile;
+      const getFiles = vi.fn()
         .mockReturnValueOnce(mockFiles)
-        .mockImplementation(() => {
+        .mockImplementationOnce(() => {
           throw new Error('Vault error');
-        });
-      mockApp.vault.getFiles = getFiles as any;
+        })
+        .mockReturnValue([...mockFiles, created]);
+      mockApp.vault.getFiles = getFiles;
       const cache = new VaultFileCache(mockApp);
 
-      expect(cache.getFiles()).toEqual(mockFiles);
+      const loaded = cache.getFiles();
+      expect(loaded).toEqual(mockFiles);
 
       cache.markDirty();
-      expect(cache.getFiles()).toEqual(mockFiles);
-      expect(getFiles).toHaveBeenCalledTimes(2);
+      // The last successful list, as the same instance, so nothing derived from it is rebuilt.
+      expect(cache.getFiles()).toBe(loaded);
+      // No further vault event is needed: the failed reload is retried.
+      expect(cache.getFiles()).toEqual([...mockFiles, created]);
+      expect(cache.getFiles()).toEqual([...mockFiles, created]);
+      expect(getFiles).toHaveBeenCalledTimes(3);
     });
 
     it('should invoke onLoadError callback when getFiles fails', () => {
       const error = new Error('Vault error');
-      mockApp.vault.getFiles = jest.fn(() => {
+      mockApp.vault.getFiles = vi.fn(() => {
         throw error;
       });
-      const onLoadError = jest.fn();
+      const onLoadError = vi.fn();
 
       const cache = new VaultFileCache(mockApp, { onLoadError });
       cache.getFiles();
@@ -51,7 +56,7 @@ describe('VaultFileCache', () => {
     });
 
     it('should not reload repeatedly when vault has no files', () => {
-      mockApp.vault.getFiles = jest.fn().mockReturnValue([]);
+      mockApp.vault.getFiles = vi.fn().mockReturnValue([]);
       const cache = new VaultFileCache(mockApp);
 
       expect(cache.getFiles()).toEqual([]);
@@ -59,62 +64,18 @@ describe('VaultFileCache', () => {
 
       expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(1);
     });
-  });
 
-  describe('initializeInBackground', () => {
-    beforeEach(() => {
-      jest.useFakeTimers();
-    });
-
-    afterEach(() => {
-      jest.useRealTimers();
-    });
-
-    it('should populate cache in background', () => {
-      const cache = new VaultFileCache(mockApp);
-      cache.initializeInBackground();
-
-      expect(mockApp.vault.getFiles).not.toHaveBeenCalled();
-
-      jest.runAllTimers();
-
-      expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(1);
-      expect(cache.getFiles()).toEqual(mockFiles);
-      expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(1);
-
-      cache.initializeInBackground();
-      jest.runAllTimers();
-
-      expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(1);
-    });
-
-    it('should invoke onLoadError callback when initialization fails', () => {
-      const error = new Error('Vault error');
-      mockApp.vault.getFiles = jest.fn(() => {
-        throw error;
-      });
-      const onLoadError = jest.fn();
-
-      const cache = new VaultFileCache(mockApp, { onLoadError });
-      cache.initializeInBackground();
-      jest.runAllTimers();
-
-      expect(onLoadError).toHaveBeenCalledWith(error);
-    });
-
-    it('should mark initialization attempted even if loading fails', () => {
-      mockApp.vault.getFiles = jest.fn(() => {
+    it('retries a failed first load on the next read, then caches the result', () => {
+      mockApp.vault.getFiles = vi.fn(() => {
         throw new Error('Vault error');
       });
-
       const cache = new VaultFileCache(mockApp);
-      cache.initializeInBackground();
-      expect(() => jest.runAllTimers()).not.toThrow();
+      expect(cache.getFiles()).toEqual([]);
 
-      cache.initializeInBackground();
-      jest.runOnlyPendingTimers();
-
-      expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(1);
+      vi.mocked(mockApp.vault.getFiles).mockReturnValue(mockFiles);
+      expect(cache.getFiles()).toBe(mockFiles);
+      expect(cache.getFiles()).toBe(mockFiles);
+      expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -129,7 +90,7 @@ describe('VaultFileCache', () => {
       expect(mockApp.vault.getFiles).toHaveBeenCalledTimes(1);
 
       const newFiles = [{ path: 'note3.md', name: 'note3.md' } as TFile];
-      jest.mocked(mockApp.vault.getFiles).mockReturnValue(newFiles);
+      vi.mocked(mockApp.vault.getFiles).mockReturnValue(newFiles);
 
       cache.markDirty();
       const files = cache.getFiles();

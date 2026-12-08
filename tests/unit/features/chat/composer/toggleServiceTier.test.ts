@@ -1,52 +1,53 @@
+import { createServiceTierPolicy } from '@/core/providers/serviceTier';
+import type { ProviderServiceTierPolicy } from '@/core/providers/types';
 import { toggleServiceTier } from '@/features/chat/composer/toggleServiceTier';
 
+function policy(selectedValue: string, hasFast = true): ProviderServiceTierPolicy {
+  return createServiceTierPolicy({
+    standard: { value: 'default', label: 'Standard' },
+    accelerated: hasFast
+      ? [
+        { value: 'priority', label: 'Fast', isFast: true },
+        { value: 'ultrafast', label: 'Ultrafast' },
+      ]
+      : [{ value: 'ultrafast', label: 'Ultrafast' }],
+    selectedValue,
+  })!;
+}
+
 describe('toggleServiceTier', () => {
-  it('persists the active tier when the current tier is inactive', async () => {
-    const onServiceTierChange = jest.fn().mockResolvedValue(undefined);
+  it.each([
+    { caseName: 'switches Standard to Fast', selected: 'default', expected: 'priority' },
+    { caseName: 'switches Fast back to Standard', selected: 'priority', expected: 'default' },
+    { caseName: 'switches another accelerated tier back to Standard', selected: 'ultrafast', expected: 'default' },
+    {
+      caseName: 'switches an accelerated tier back to Standard without a Fast tier',
+      selected: 'ultrafast',
+      expected: 'default',
+      hasFast: false,
+    },
+  ])('$caseName from the provider-resolved selection', async ({ selected, expected, hasFast = true }) => {
+    const onServiceTierChange = vi.fn().mockResolvedValue(undefined);
 
     await expect(toggleServiceTier({
-      getSettings: () => ({ serviceTier: 'default' }),
-      getUIConfig: () => ({
-        getServiceTierToggle: () => ({
-          inactiveValue: 'default',
-          inactiveLabel: 'Standard',
-          activeValue: 'priority',
-          activeLabel: 'Fast',
-          isActive: false,
-        }),
-      }),
+      // The provider's resolved policy selection decides the toggle direction, independent of raw settings.
+      getSettings: () => ({ serviceTier: 'unsupported' }),
+      getUIConfig: () => ({ getServiceTierToggle: () => policy(selected, hasFast) }),
       onServiceTierChange,
     })).resolves.toBe(true);
 
-    expect(onServiceTierChange).toHaveBeenCalledWith('priority');
+    expect(onServiceTierChange).toHaveBeenCalledWith(expected);
   });
 
-  it('uses the provider-resolved active state instead of the raw setting', async () => {
-    const onServiceTierChange = jest.fn().mockResolvedValue(undefined);
-
-    await expect(toggleServiceTier({
-      getSettings: () => ({ serviceTier: 'fast' }),
-      getUIConfig: () => ({
-        getServiceTierToggle: () => ({
-          inactiveValue: 'default',
-          inactiveLabel: 'Standard',
-          activeValue: 'priority',
-          activeLabel: 'Fast',
-          isActive: true,
-        }),
-      }),
-      onServiceTierChange,
-    })).resolves.toBe(true);
-
-    expect(onServiceTierChange).toHaveBeenCalledWith('default');
-  });
-
-  it('returns false without persisting when the provider has no service-tier toggle', async () => {
-    const onServiceTierChange = jest.fn().mockResolvedValue(undefined);
+  it.each([
+    { caseName: 'no service tiers', getServiceTierToggle: undefined },
+    { caseName: 'tiers without a Fast tier', getServiceTierToggle: () => policy('default', false) },
+  ])('returns false without persisting for $caseName', async ({ getServiceTierToggle }) => {
+    const onServiceTierChange = vi.fn().mockResolvedValue(undefined);
 
     await expect(toggleServiceTier({
       getSettings: () => ({ serviceTier: 'default' }),
-      getUIConfig: () => ({}),
+      getUIConfig: () => ({ getServiceTierToggle }),
       onServiceTierChange,
     })).resolves.toBe(false);
 
@@ -58,16 +59,8 @@ describe('toggleServiceTier', () => {
 
     await expect(toggleServiceTier({
       getSettings: () => ({ serviceTier: 'priority' }),
-      getUIConfig: () => ({
-        getServiceTierToggle: () => ({
-          inactiveValue: 'default',
-          inactiveLabel: 'Standard',
-          activeValue: 'priority',
-          activeLabel: 'Fast',
-          isActive: true,
-        }),
-      }),
-      onServiceTierChange: jest.fn().mockRejectedValue(failure),
+      getUIConfig: () => ({ getServiceTierToggle: () => policy('priority') }),
+      onServiceTierChange: vi.fn().mockRejectedValue(failure),
     })).rejects.toBe(failure);
   });
 });

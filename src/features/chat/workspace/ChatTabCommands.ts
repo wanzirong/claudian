@@ -2,6 +2,7 @@ import type { Command, Workspace } from 'obsidian';
 
 import { VIEW_TYPE_CLAUDIAN } from '@/core/types';
 import type { ChatViewHost } from '@/features/chat/ChatFeatureHost';
+import { t } from '@/i18n/i18n';
 
 export interface ChatTabCommandsDeps {
   readonly workspace: Pick<Workspace, 'getLeavesOfType'>;
@@ -21,37 +22,31 @@ export function createChatTabCommands(deps: ChatTabCommandsDeps): Command[] {
     return deps.workspace.getLeavesOfType(VIEW_TYPE_CLAUDIAN).length === 0;
   };
 
-  const openNewTab = async (): Promise<void> => {
+  const startNew = async (): Promise<void> => {
     const existingView = views.getView();
     if (existingView) {
-      if (await existingView.handleNewConversationCommand()) return;
-      await existingView.createNewTab();
+      await existingView.startNewConversation();
       return;
     }
     await views.activateView();
     views.getView()?.focusActiveInput();
   };
 
-  /** The focused view's tab manager, unless dual-pane navigation owns the tab commands. */
-  const getCompactTabManager = () => {
-    const view = views.getView();
-    if (!view || view.isDualPaneMode()) return null;
-    return view.getTabManager();
-  };
+  const getCompactTabManager = () => views.getView()?.getCompactTabManager() ?? null;
 
   return [
     {
       id: 'new-tab',
-      name: 'New',
+      name: t('chat.tabNavigation.commandNew'),
       checkCallback: (checking: boolean) => {
         if (!canCreateNewTab()) return false;
-        if (!checking) void openNewTab();
+        if (!checking) void startNew();
         return true;
       },
     },
     {
       id: 'new-session',
-      name: 'Replace current conversation',
+      name: t('chat.tabNavigation.commandReplace'),
       checkCallback: (checking: boolean) => {
         const tabManager = getCompactTabManager();
         const activeTab = tabManager?.getActiveTab();
@@ -62,14 +57,30 @@ export function createChatTabCommands(deps: ChatTabCommandsDeps): Command[] {
     },
     {
       id: 'close-current-tab',
-      name: 'Close current tab',
+      name: t('chat.tabNavigation.commandClose'),
       checkCallback: (checking: boolean) => {
-        const tabManager = getCompactTabManager();
-        if (!tabManager) return false;
-        if (!checking) {
-          const activeTabId = tabManager.getActiveTabId();
-          if (activeTabId) void tabManager.closeTab(activeTabId);
-        }
+        if (!getCompactTabManager()) return false;
+        if (!checking) views.getView()?.closeActiveTab();
+        return true;
+      },
+    },
+    {
+      id: 'rename-current-tab',
+      name: t('chat.tabNavigation.commandRename'),
+      checkCallback: (checking: boolean) => {
+        const view = views.getView();
+        if (!view?.isTabBarVisible()) return false;
+        if (!checking) view.renameActiveTab();
+        return true;
+      },
+    },
+    {
+      id: 'reopen-closed-tab',
+      name: t('chat.tabNavigation.commandReopen'),
+      checkCallback: (checking: boolean) => {
+        const view = views.getView();
+        if (!view?.canReopenClosedTab()) return false;
+        if (!checking) view.reopenClosedTab();
         return true;
       },
     },

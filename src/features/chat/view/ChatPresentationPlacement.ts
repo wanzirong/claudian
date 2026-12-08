@@ -1,9 +1,8 @@
-import type { ChatTab, TabId, TabTranscriptPlacement } from '@/features/chat/tabs/ChatTab';
+import type { ChatTab, TabTranscriptPlacement } from '@/features/chat/tabs/ChatTab';
 import type { ZenModeSlots } from '@/features/chat/zen/types';
 
 export interface ChatPresentationContext {
   getActiveTab(): ChatTab | null;
-  getTab(tabId: TabId): ChatTab | null;
   isWide(): boolean;
   getTabCount(): number | null;
 }
@@ -13,21 +12,31 @@ export interface ChatPresentationContext {
  * and side-chat chip live, in the view footer or in attached zen slots.
  */
 export class ChatPresentationPlacement {
+  private chatPanelEl: HTMLElement | null = null;
   private inputFooterEl: HTMLElement | null = null;
   private sideChatChipHostEl: HTMLElement | null = null;
+  private backgroundTasksPanelHostEl: HTMLElement | null = null;
   private inputNavRowHostEl: HTMLElement | null = null;
   private activeInputSlotEl: HTMLElement | null = null;
   private navRowContentEl: HTMLElement | null = null;
-  private activeInputTabId: TabId | null = null;
+  /**
+   * The runtime whose composer sits in the active input slot. Held by reference, not by id: a
+   * rebind installs a new runtime under the same tab id, so an id match cannot tell whether the
+   * composer in the slot still belongs to the active tab.
+   */
+  private activeInputTab: ChatTab | null = null;
   private sideChatChipTab: ChatTab | null = null;
   private zenSlots: ZenModeSlots | null = null;
   private zenTranscript: { tab: ChatTab; placement: TabTranscriptPlacement } | null = null;
 
   constructor(private readonly context: ChatPresentationContext) {}
 
-  /** Builds the view-owned footer: chip slot, navigation row host, and composer slot. */
+  /** Builds the view-owned footer: background tasks panel slot, chip slot, navigation row host, and composer slot. */
   mount(chatPanelEl: HTMLElement): void {
+    this.chatPanelEl = chatPanelEl;
     this.inputFooterEl = chatPanelEl.createDiv({ cls: 'claudian-input-footer' });
+    // Full width above the chip row, wherever the chip row sits.
+    this.backgroundTasksPanelHostEl = this.inputFooterEl.createDiv({ cls: 'claudian-background-tasks-panel-slot' });
     this.sideChatChipHostEl = this.inputFooterEl.createDiv({ cls: 'claudian-side-chat-chip-slot' });
     this.inputNavRowHostEl = this.inputFooterEl.createDiv({
       cls: 'claudian-input-nav-row claudian-view-input-nav-row',
@@ -60,16 +69,18 @@ export class ChatPresentationPlacement {
     if (!activeTab) {
       activeInputSlotEl.empty();
       zenComposerSlotEl?.empty();
-      this.activeInputTabId = null;
+      this.activeInputTab = null;
       return;
     }
 
-    if (this.activeInputTabId && this.activeInputTabId !== activeTab.id) {
-      this.context.getTab(this.activeInputTabId)?.placement.restoreComposer();
+    if (this.activeInputTab && this.activeInputTab !== activeTab) {
+      this.#closeComposerPopups(this.activeInputTab);
+      this.activeInputTab.placement.restoreComposer();
     }
 
-    if (this.activeInputTabId === activeTab.id) {
+    if (this.activeInputTab === activeTab) {
       if (!activeTab.placement.isComposerPlacedIn(inputSlotEl)) {
+        this.#closeComposerPopups(activeTab);
         activeTab.placement.placeComposer(inputSlotEl);
       }
       return;
@@ -77,10 +88,10 @@ export class ChatPresentationPlacement {
 
     inputSlotEl.empty();
     activeTab.placement.placeComposer(inputSlotEl);
-    this.activeInputTabId = activeTab.id;
+    this.activeInputTab = activeTab;
   }
 
-  /** Places the side-chat chip host for the active tab and the current layout. */
+  /** Lends the side-chat chip and full height hosts to the active tab for the current layout. */
   updateChip(): void {
     const hostEl = this.sideChatChipHostEl;
     if (!hostEl) return;
@@ -93,12 +104,18 @@ export class ChatPresentationPlacement {
       }
     }
     const chipTab = this.context.getActiveTab();
-    if (this.sideChatChipTab !== chipTab) this.sideChatChipTab?.placement.setSideChatChipHost(null);
+    if (this.sideChatChipTab !== chipTab) {
+      this.#releaseHosts(this.sideChatChipTab);
+    }
     this.sideChatChipTab = chipTab;
-    // Zen provides its own chip slot; the wide layout keeps the chip inside the composer.
-    chipTab?.placement.setSideChatChipHost(
-      this.zenSlots?.sideChatChipEl ?? (isWide ? null : hostEl),
-    );
+    // Zen provides its own chip slot; the wide layout keeps the chip inside the composer. Outside
+    // the footer, the background tasks panel opens right above its pill.
+    chipTab?.placement.setChipHost(this.zenSlots?.sideChatChipEl ?? (isWide ? null : hostEl));
+    chipTab?.placement.setBackgroundTasksPanelHost(this.zenSlots || isWide ? null : this.backgroundTasksPanelHostEl);
+    // Zen keeps only the chat: no background tasks pill or panel.
+    chipTab?.placement.setBackgroundTasksPresented(!this.zenSlots);
+    // The floating zen composer has no transcript of its own to give up.
+    chipTab?.placement.setFullHeightHost(this.zenSlots ? null : this.chatPanelEl);
   }
 
   /** Lends presentation to zen slots until the returned release runs. */
@@ -112,15 +129,33 @@ export class ChatPresentationPlacement {
     };
   }
 
-  /** Returns the chip and the active composer to their tab-owned locations. */
-  restoreAll(): void {
-    this.sideChatChipTab?.placement.setSideChatChipHost(null);
-    this.sideChatChipTab = null;
-    if (!this.activeInputTabId) return;
+  /**
+   * Open menus and suggestions listen in the window they opened in and keep their keys while
+   * open; a composer leaving its host (tab switch, or zen moving it, possibly to another window)
+   * closes them first.
+   */
+  #closeComposerPopups(tab: ChatTab): void {
+    tab.composer.closeOpenMenu();
+    tab.composer.dismissDropdownFor(null);
+  }
 
-    this.context.getTab(this.activeInputTabId)?.placement.restoreComposer();
+  /** Returns the chip row, panel, and the active composer to their tab-owned locations. */
+  restoreAll(): void {
+    this.#releaseHosts(this.sideChatChipTab);
+    this.sideChatChipTab = null;
+    if (!this.activeInputTab) return;
+
+    this.#closeComposerPopups(this.activeInputTab);
+    this.activeInputTab.placement.restoreComposer();
     this.activeInputSlotEl?.empty();
-    this.activeInputTabId = null;
+    this.activeInputTab = null;
+  }
+
+  #releaseHosts(tab: ChatTab | null): void {
+    tab?.placement.setChipHost(null);
+    tab?.placement.setBackgroundTasksPanelHost(null);
+    tab?.placement.setBackgroundTasksPresented(true);
+    tab?.placement.setFullHeightHost(null);
   }
 
   /** Moves the active transcript into zen history, restoring any other placement first. */

@@ -1,3 +1,4 @@
+import { resolveServiceTierToggleTarget } from '@/core/providers/serviceTier';
 import type { ProviderChatUIConfig } from '@/core/providers/types';
 
 export interface ServiceTierActionSettings extends Record<string, unknown> {
@@ -10,18 +11,16 @@ export interface ServiceTierActionContext {
   onServiceTierChange(serviceTier: string): Promise<void>;
 }
 
+/** Fast mode on/off: the standard tier switches to Fast, any accelerated tier back to standard. */
 export async function toggleServiceTier(
   context: ServiceTierActionContext,
 ): Promise<boolean> {
-  const settings = context.getSettings();
-  const toggleConfig = context.getUIConfig().getServiceTierToggle?.(settings) ?? null;
-  if (!toggleConfig) {
+  const policy = context.getUIConfig().getServiceTierToggle?.(context.getSettings()) ?? null;
+  const next = resolveServiceTierToggleTarget(policy);
+  if (next === null) {
     return false;
   }
 
-  const next = toggleConfig.isActive
-    ? toggleConfig.inactiveValue
-    : toggleConfig.activeValue;
   await context.onServiceTierChange(next);
   return true;
 }

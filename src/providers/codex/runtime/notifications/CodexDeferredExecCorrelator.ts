@@ -1,6 +1,8 @@
 import * as path from 'path';
 
+import type { ToolProviderPayload } from '@/core/types';
 import {
+  codexScriptToolNamesMatch,
   codexToolRequestsMatch,
   type DecodedCodexExecEnvelopeCall,
   isCodexToolOutputError,
@@ -17,6 +19,7 @@ import { asRecord, firstString } from './codexNotificationValues';
 import type { CodexToolChunkSink, CodexToolLedger } from './CodexToolLedger';
 
 interface ExpectedCall {
+  providerPayload?: ToolProviderPayload;
   name: string;
   input: Record<string, unknown>;
   comparisonInput?: Record<string, unknown>;
@@ -189,10 +192,11 @@ export class CodexDeferredExecCorrelator {
     });
     deferredExec.expectedCalls.forEach((call, index) => {
       if (call.claimed) {
-        // Native completion carries search sources and withheld command output;
-        // script output closes those only when the turn ends.
+        // Native completion carries search sources, MCP results and withheld command
+        // output; script output, which may only report a yield, closes those at turn end.
         if (emitResult && !call.canonicalCompleted && call.canonicalItemId
-          && (turnEnded || (this.options.streamRawExecCalls && call.name !== 'WebSearch' && !deferredExec.withholdsRawOutput))) {
+          && (turnEnded || (this.options.streamRawExecCalls && call.name !== 'WebSearch' && !call.name.startsWith('mcp__')
+            && !deferredExec.withholdsRawOutput))) {
           this.ledger.canonicalCompletedIds.add(call.canonicalItemId);
           this.sink.emit({ type: 'tool_result', id: call.canonicalItemId, ...resultFor(call) });
           call.canonicalCompleted = true;
@@ -203,7 +207,10 @@ export class CodexDeferredExecCorrelator {
         ? deferredExec.callId
         : `${deferredExec.callId}:${index + 1}`;
       if (!call.fallbackId) {
-        this.sink.emitToolUse({ type: 'tool_use', id: fallbackId, name: call.name, input: call.input });
+        this.sink.emitToolUse({
+          type: 'tool_use', id: fallbackId, name: call.name, input: call.input,
+          ...(call.providerPayload ? { providerPayload: call.providerPayload } : {}),
+        });
         call.fallbackId = fallbackId;
       }
       if (emitResult && !this.ledger.emittedResultIds.has(fallbackId)) {
@@ -275,7 +282,7 @@ export class CodexDeferredExecCorrelator {
     const projectedName = semanticToolName(name);
     const availableCalls = [...this.#deferredCalls.values()].flatMap(deferredExec => (
       deferredExec.expectedCalls
-        .filter(call => !call.claimed && call.name === projectedName)
+        .filter(call => !call.claimed && codexScriptToolNamesMatch(call.name, projectedName))
         .map(expectedCall => ({ deferredExec, expectedCall }))
     ));
     const sameIdCalls = canonicalItemId
@@ -331,7 +338,7 @@ function semanticToolName(name: string): string {
 function projectRawSemanticToolCall(
   call: DecodedCodexExecEnvelopeCall,
   workingDirectory?: string,
-): Pick<ExpectedCall, 'name' | 'input' | 'comparisonInput'> {
+): Pick<ExpectedCall, 'name' | 'input' | 'comparisonInput' | 'providerPayload'> {
   const { name, input, rawName, rawInput } = call;
   if (rawName === 'update_plan') {
     const explanation = firstString(rawInput.explanation);
@@ -360,7 +367,7 @@ function projectRawSemanticToolCall(
       },
     };
   }
-  return { name: semanticToolName(name), input };
+  return { name: semanticToolName(name), input, ...(call.providerPayload ? { providerPayload: call.providerPayload } : {}) };
 }
 
 function toolInputsCompatible(

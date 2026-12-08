@@ -1,4 +1,5 @@
-/** @jest-environment jsdom */
+// @test-ci {"inputs":["src/style/**"]}
+/** @vitest-environment jsdom */
 
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -26,30 +27,21 @@ describe('Long conversation message styles', () => {
     return window.getComputedStyle(assistantMessage);
   }
 
-  it('disables assistant layout isolation on Windows', () => {
-    const assistantStyle = getAssistantStyle('mod-windows');
-
-    expect({
-      contentVisibility: assistantStyle.getPropertyValue('content-visibility'),
-      containIntrinsicSize: assistantStyle.getPropertyValue('contain-intrinsic-size'),
-    }).toEqual({
-      contentVisibility: 'visible',
-      containIntrinsicSize: 'none',
-    });
-  });
-
+  // Offscreen layout skipping crashed Windows renderers (#1256), jumped macOS
+  // scroll positions (#1596), and crashed accessibility serialization (#1597).
   it.each([
+    ['Windows', 'mod-windows'],
     ['macOS', 'mod-macos'],
     ['Linux', 'mod-linux'],
-  ])('keeps assistant layout isolation on %s', (_platform, platformClass) => {
+  ])('does not skip offscreen assistant layout on %s', (_platform, platformClass) => {
     const assistantStyle = getAssistantStyle(platformClass);
 
     expect({
       contentVisibility: assistantStyle.getPropertyValue('content-visibility'),
       containIntrinsicSize: assistantStyle.getPropertyValue('contain-intrinsic-size'),
     }).toEqual({
-      contentVisibility: 'auto',
-      containIntrinsicSize: 'auto 23.5rem',
+      contentVisibility: '',
+      containIntrinsicSize: '',
     });
   });
 });
@@ -148,6 +140,31 @@ describe('Message action row visibility', () => {
       const computed = window.getComputedStyle(actions);
       expect(computed.opacity).toBe('0');
       expect(computed.display).toBe('flex');
+    } finally {
+      message.remove();
+      style.remove();
+    }
+  });
+});
+
+describe('Message text size', () => {
+  // Chat prose follows Obsidian's note text size (#2052), times the user's chat font scale (#2222).
+  it.each([
+    ['user', 'claudian-message-user'],
+    ['assistant', 'claudian-message-assistant'],
+  ])('uses the scaled note text size for %s message content', (_role, roleClass) => {
+    const style = document.createElement('style');
+    style.textContent = readFileSync(path.resolve('src/style/components/messages.css'), 'utf8');
+    document.head.appendChild(style);
+
+    const message = document.createElement('div');
+    message.className = `claudian-message ${roleClass}`;
+    message.innerHTML = '<div class="claudian-message-content"><div class="claudian-text-block"><p></p></div></div>';
+    document.body.appendChild(message);
+
+    try {
+      const content = message.querySelector<HTMLElement>('.claudian-message-content')!;
+      expect(window.getComputedStyle(content).getPropertyValue('font-size')).toBe('calc(16 * var(--claudian-font-px))');
     } finally {
       message.remove();
       style.remove();

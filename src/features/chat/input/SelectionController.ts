@@ -1,14 +1,19 @@
+import type { EditorSelection, Text } from '@codemirror/state';
 import type { App, WorkspaceLeaf } from 'obsidian';
-import { MarkdownView } from 'obsidian';
+import { FileView, MarkdownView, TextFileView } from 'obsidian';
 
 import type { EditorSelectionContext } from '@/core/prompt/editorContext';
 import type { ComposerContextTray } from '@/features/chat/composer/ComposerContextTray';
 import type { StoredSelection } from '@/features/chat/state/types';
+import { t } from '@/i18n/i18n';
 import { hideSelectionHighlight, showSelectionHighlight } from '@/shared/components/SelectionHighlight';
 import { getEditorView } from '@/utils/obsidianCompat';
 
 const INPUT_HANDOFF_GRACE_MS = 1500;
 const HIGHLIGHT_KEY = 'claudian-selection';
+// Gates the ::highlight() rule while the highlight is registered: an ungated rule makes Chromium
+// resolve a highlight style for every element on every restyle, even with no highlight registered.
+const HIGHLIGHT_ACTIVE_CLASS = 'claudian-selection-highlight-active';
 
 type CustomHighlightRegistry = {
   delete: (name: string) => boolean;
@@ -16,6 +21,11 @@ type CustomHighlightRegistry = {
 };
 type CustomHighlightConstructor = new (...ranges: Range[]) => unknown;
 type FocusScopeInput = HTMLElement | HTMLElement[];
+/**
+ * An edit-mode selection also keeps the immutable CodeMirror document and selection it was read from:
+ * while both are unchanged, so is everything derived from them.
+ */
+type TrackedSelection = StoredSelection & { source?: { doc: Text; selection: EditorSelection } };
 
 export class SelectionController {
   private app: App;
@@ -24,9 +34,10 @@ export class SelectionController {
   private focusScopeEls: HTMLElement[];
   private onUserSelectionChanged: (() => void) | null;
   private owningLeaf: WorkspaceLeaf | null;
-  private storedSelection: StoredSelection | null = null;
+  private storedSelection: TrackedSelection | null = null;
   private inputHandoffGraceUntil: number | null = null;
   private started = false;
+  private highlightGateEl: HTMLElement | null = null;
   private readonly focusScopePointerDownHandler = () => {
     if (!this.storedSelection) return;
     this.inputHandoffGraceUntil = Date.now() + INPUT_HANDOFF_GRACE_MS;
@@ -90,22 +101,37 @@ export class SelectionController {
   poll(): void {
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (!view) {
+      // Other file views (source viewers, PDFs, plugin views) expose their text through the DOM.
+      const fileView = this.app.workspace.getActiveViewOfType(FileView);
+      if (fileView) {
+        this.#pollDOMSelection(fileView);
+        return;
+      }
       // Keep the captured selection only while focus is transitioning into
       // the chat UI; any other leaf switch should drop stale prompt context.
-      this.#clearWhenMarkdownContextIsUnavailable();
+      this.#releaseUnlessHandingOff();
       return;
     }
 
     // Reading/preview mode has no usable CM6 selection — use DOM selection instead
     if (view.getMode() === 'preview') {
-      this.#pollReadingMode(view);
+      this.#pollDOMSelection(view);
       return;
     }
 
     const editor = view.editor;
     const editorView = getEditorView(editor);
     if (!editorView) {
-      this.#clearWhenMarkdownContextIsUnavailable();
+      this.#releaseUnlessHandingOff();
+      return;
+    }
+
+    const notePath = view.file?.path || 'unknown';
+    const source = { doc: editorView.state.doc, selection: editorView.state.selection };
+    const s = this.storedSelection;
+    if (s?.editorView === editorView && s.notePath === notePath
+      && s.source?.doc === source.doc && s.source.selection === source.selection) {
+      this.inputHandoffGraceUntil = null;
       return;
     }
 
@@ -119,10 +145,8 @@ export class SelectionController {
       const to = editor.posToOffset(toPos);
       const startLine = fromPos.line + 1; // 1-indexed for display
 
-      const notePath = view.file?.path || 'unknown';
       const lineCount = selectedText.split(/\r?\n/).length;
 
-      const s = this.storedSelection;
       const sameRange = s
         && s.editorView === editorView
         && s.from === from
@@ -137,19 +161,21 @@ export class SelectionController {
         if (s && !sameRange) {
           this.#clearHighlight();
         }
-        this.storedSelection = { notePath, selectedText, lineCount, startLine, from, to, editorView };
+        this.storedSelection = { notePath, selectedText, lineCount, startLine, from, to, editorView, source };
         this.updateIndicator();
         this.onUserSelectionChanged?.();
+      } else if (s) {
+        s.source = source;
       }
     } else {
-      this.#handleDeselection();
+      this.#releaseUnlessHandingOff();
     }
   }
 
-  #pollReadingMode(view: MarkdownView): void {
+  #pollDOMSelection(view: FileView): void {
     const containerEl = view.containerEl;
     if (!containerEl) {
-      this.#clearWhenMarkdownContextIsUnavailable();
+      this.#releaseUnlessHandingOff();
       return;
     }
 
@@ -163,7 +189,7 @@ export class SelectionController {
         (!anchorNode || !containerEl.contains(anchorNode))
         && (!focusNode || !containerEl.contains(focusNode))
       ) {
-        this.#handleDeselection();
+        this.#releaseUnlessHandingOff();
         return;
       }
 
@@ -181,30 +207,54 @@ export class SelectionController {
 
       if (!unchanged) {
         this.#clearHighlight();
-        this.storedSelection = { notePath, selectedText, lineCount, domRanges };
+        const startLine = this.#findSourceLine(view, selection);
+        this.storedSelection = {
+          notePath,
+          selectedText,
+          lineCount,
+          domRanges,
+          ...(startLine !== undefined && { startLine }),
+        };
         this.updateIndicator();
         this.onUserSelectionChanged?.();
       }
     } else {
-      this.#handleDeselection();
+      this.#releaseUnlessHandingOff();
     }
   }
 
-  private get cssHighlights(): CustomHighlightRegistry | null {
-    const css = typeof CSS === 'undefined'
-      ? null
-      : CSS as unknown as { highlights?: CustomHighlightRegistry };
-    return css?.highlights ?? null;
+  /** Maps a selection to its 1-indexed source line only where the view renders its source verbatim. */
+  #findSourceLine(view: FileView, selection: Selection | null): number | undefined {
+    if (!(view instanceof TextFileView) || selection?.rangeCount !== 1) return undefined;
+
+    const source = view.getViewData();
+    const range = selection.getRangeAt(0);
+    let node: Node | null = range.commonAncestorContainer;
+    while (node && view.containerEl.contains(node)) {
+      const text = node.textContent ?? '';
+      // Ancestors only gain text, so none further up can match.
+      if (text.length > source.length) return undefined;
+      if (text === source) {
+        const prefix = view.containerEl.ownerDocument.createRange();
+        prefix.selectNodeContents(node);
+        prefix.setEnd(range.startContainer, range.startOffset);
+        return source.slice(0, prefix.toString().length).split(/\r?\n/).length;
+      }
+      node = node.parentNode;
+    }
+    return undefined;
   }
 
-  private get highlightConstructor(): CustomHighlightConstructor | null {
-    const ownerWindow = this.inputEl.ownerDocument.defaultView as unknown as {
+  /** A pop-out note's ranges only paint through its own window's highlight registry. */
+  #highlightApi(doc: Document | null | undefined): {
+    highlights: CustomHighlightRegistry | null;
+    Highlight: CustomHighlightConstructor | null;
+  } {
+    const view = doc?.defaultView as unknown as {
+      CSS?: { highlights?: CustomHighlightRegistry };
       Highlight?: CustomHighlightConstructor;
     } | null;
-    const rendererWindow = typeof window === 'undefined'
-      ? null
-      : window as unknown as { Highlight?: CustomHighlightConstructor };
-    return ownerWindow?.Highlight ?? rendererWindow?.Highlight ?? null;
+    return { highlights: view?.CSS?.highlights ?? null, Highlight: view?.Highlight ?? null };
   }
 
   #rangesMatch(a: Range, b: Range): boolean {
@@ -263,10 +313,6 @@ export class SelectionController {
     return Array.from(new Set(focusScopes.filter(Boolean)));
   }
 
-  #getFocusScopeOwnerDocument(): Document | null {
-    return this.focusScopeEls[0]?.ownerDocument ?? this.inputEl.ownerDocument ?? null;
-  }
-
   #isNodeWithinFocusScopes(node: Node): boolean {
     return this.focusScopeEls.some((focusScopeEl) =>
       node === focusScopeEl || focusScopeEl.contains(node)
@@ -274,10 +320,13 @@ export class SelectionController {
   }
 
   #isFocusWithinChatSidebar(): boolean {
-    const activeElement = this.#getActiveElement(this.#getFocusScopeOwnerDocument()) as Node | null;
-    if (activeElement !== null && this.#isNodeWithinFocusScopes(activeElement)) {
-      return true;
-    }
+    // Zen can move the composer into another window than the tab content, so each scope
+    // reads focus from its own document.
+    const focused = this.focusScopeEls.some((focusScopeEl) => {
+      const activeElement = focusScopeEl.ownerDocument.activeElement;
+      return activeElement !== null && this.#isNodeWithinFocusScopes(activeElement);
+    });
+    if (focused) return true;
 
     return this.owningLeaf !== null
       && this.app.workspace.getMostRecentLeaf() === this.owningLeaf;
@@ -302,10 +351,11 @@ export class SelectionController {
       return false;
     }
 
-    return this.#selectionMatchesRanges(this.#getDocumentSelection(this.#getFocusScopeOwnerDocument()), ranges);
+    return this.#selectionMatchesRanges(this.#getDocumentSelection(ranges[0]?.startContainer.ownerDocument), ranges);
   }
 
-  #clearWhenMarkdownContextIsUnavailable(): void {
+  /** Drops the stored selection the user left, unless focus is moving into the chat input. */
+  #releaseUnlessHandingOff(): void {
     if (!this.storedSelection) return;
     if (this.#isFocusWithinChatSidebar()) {
       this.inputHandoffGraceUntil = null;
@@ -315,28 +365,7 @@ export class SelectionController {
       return;
     }
 
-    this.inputHandoffGraceUntil = null;
-    this.#clearHighlight();
-    this.storedSelection = null;
-    this.updateIndicator();
-    this.onUserSelectionChanged?.();
-  }
-
-  #handleDeselection(): void {
-    if (!this.storedSelection) return;
-    if (this.#isFocusWithinChatSidebar()) {
-      this.inputHandoffGraceUntil = null;
-      return;
-    }
-
-    if (this.inputHandoffGraceUntil !== null && Date.now() <= this.inputHandoffGraceUntil) {
-      return;
-    }
-
-    this.inputHandoffGraceUntil = null;
-    this.#clearHighlight();
-    this.storedSelection = null;
-    this.updateIndicator();
+    this.clear();
     this.onUserSelectionChanged?.();
   }
 
@@ -364,23 +393,34 @@ export class SelectionController {
     if (sel.domRanges?.length) {
       if (this.#isNativePreviewSelectionVisible(sel.domRanges)) {
         // Native is showing — clear any stale mock
-        this.cssHighlights?.delete(HIGHLIGHT_KEY);
+        this.#deletePreviewHighlight();
         return;
       }
       // Native selection not visible (e.g., input has focus) — show mock
       const validRanges = sel.domRanges.filter(r => r.startContainer.isConnected);
-      const HighlightCtor = this.highlightConstructor;
-      if (validRanges.length && HighlightCtor) {
-        this.cssHighlights?.set(HIGHLIGHT_KEY, new HighlightCtor(...validRanges));
+      const doc = validRanges[0]?.startContainer.ownerDocument;
+      const { highlights, Highlight } = this.#highlightApi(doc);
+      if (validRanges.length && Highlight && highlights) {
+        this.#deletePreviewHighlight();
+        highlights.set(HIGHLIGHT_KEY, new Highlight(...validRanges));
+        this.highlightGateEl = doc?.body ?? null;
+        this.highlightGateEl?.addClass(HIGHLIGHT_ACTIVE_CLASS);
       }
     }
+  }
+
+  #deletePreviewHighlight(): void {
+    // The gate is the body of the document whose registry holds the highlight.
+    this.#highlightApi(this.highlightGateEl?.ownerDocument).highlights?.delete(HIGHLIGHT_KEY);
+    this.highlightGateEl?.removeClass(HIGHLIGHT_ACTIVE_CLASS);
+    this.highlightGateEl = null;
   }
 
   #clearHighlight(): void {
     if (this.storedSelection?.editorView) {
       hideSelectionHighlight(this.storedSelection.editorView);
     }
-    this.cssHighlights?.delete(HIGHLIGHT_KEY);
+    this.#deletePreviewHighlight();
   }
 
   // ============================================
@@ -389,8 +429,8 @@ export class SelectionController {
 
   private updateIndicator(): void {
     if (this.storedSelection) {
-      const lineText = this.storedSelection.lineCount === 1 ? 'line' : 'lines';
-      const label = `${this.storedSelection.lineCount} ${lineText} selected`;
+      const { lineCount } = this.storedSelection;
+      const label = t(lineCount === 1 ? 'chat.selectedContext.line' : 'chat.selectedContext.lines', { count: lineCount });
       this.contextTray.setItems('editor-selection', [{
         id: 'editor-selection',
         kind: 'selection',

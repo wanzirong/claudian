@@ -1,13 +1,13 @@
+/** Resolves a turn's native configuration: model, effort, approval and sandbox policy, and prompt. */
+
 import type { ProviderExecutionRequest } from '@/core/execution';
-import { buildContextFromHistory, buildPromptWithHistoryContext } from '@/core/prompt/historyContext';
-import { buildSystemPrompt, type SystemPromptSettings } from '@/core/prompt/mainAgent';
-import {
-  appendLinkedContent,
-  appendLinkedContentBody,
-  appendSelectionContexts,
-  appendSessionReferences,
-} from '@/core/prompt/promptContext';
+import { buildContextFromHistory } from '@/core/prompt/historyContext';
+import { appendExecutionContext } from '@/core/prompt/promptContext';
+import { buildRecoveryPrompt } from '@/core/prompt/recoveryPrompt';
+import { resolvePermissionMode } from '@/core/providers/permissionModes';
+import type { ProviderRuntimeHost, ProviderSelectionDefaults } from '@/core/providers/ProviderRuntimeHost';
 import type { ChatMessage } from '@/core/types';
+import { type CodexProviderSettings, type CodexSafeMode, decodeCodexConfig } from '@/providers/codex/config';
 import { getCodexModelOptions } from '@/providers/codex/modelOptions';
 import {
   findCodexModel,
@@ -16,10 +16,8 @@ import {
   resolveCodexReasoningEffort,
 } from '@/providers/codex/models';
 import { toCodexRuntimeModelId } from '@/providers/codex/modelSelection';
+import { CODEX_PERMISSION_MODE_POLICY } from '@/providers/codex/permissionModes';
 import type { ConfigReadResult, SandboxPolicy } from '@/providers/codex/runtime/codexAppServerTypes';
-import { type CodexSafeMode, getCodexProviderSettings } from '@/providers/codex/settings';
-
-/** Resolves a turn's native configuration: model, effort, approval and sandbox policy, and prompt. */
 
 const PASSIVE_INSTRUCTIONS =
   'Do not invoke tools. Complete the request only from the supplied input and context.';
@@ -32,34 +30,40 @@ export interface CodexPolicy {
   readonly sandboxPolicy?: SandboxPolicy;
 }
 
-/** Plugin settings with the Codex provider's saved projections applied. */
-export function resolveCodexTurnSettings(pluginSettings: unknown): Record<string, unknown> {
-  const settings = pluginSettings as Record<string, unknown>;
+/** The inputs a Codex turn resolves against when its request leaves a field unset. */
+interface CodexTurnSettings {
+  readonly codex: CodexProviderSettings;
+  /** Saved Codex preferences, else the current selections; the permission mode is Codex's projected one. */
+  readonly selection: ProviderSelectionDefaults;
+}
+
+export function resolveCodexTurnSettings(
+  host: Pick<ProviderRuntimeHost, 'config' | 'providerSelection' | 'savedSelection' | 'selection'>,
+): CodexTurnSettings {
+  const { savedSelection: saved, selection: current } = host;
   return {
-    ...settings,
-    model: readProviderProjection(settings, 'savedProviderModel')
-      ?? settings.model,
-    effortLevel: readProviderProjection(settings, 'savedProviderEffort')
-      ?? settings.effortLevel,
-    serviceTier: readProviderProjection(settings, 'savedProviderServiceTier')
-      ?? settings.serviceTier,
-    permissionMode: readProviderProjection(
-      settings,
-      'savedProviderPermissionMode',
-    ) ?? settings.permissionMode,
+    codex: decodeCodexConfig(host.config),
+    selection: {
+      model: saved.model ?? current.model,
+      effortLevel: saved.effortLevel ?? current.effortLevel,
+      serviceTier: saved.serviceTier ?? current.serviceTier,
+      // The current selection may belong to another provider; the projection never carries it over.
+      // Read only when a request leaves its mode unset.
+      get permissionMode() { return host.providerSelection.permissionMode; },
+    },
   };
 }
 
 /** The runtime model ID of an enabled selection, or null when none is usable. */
 export function resolveCodexTurnModel(
   request: ProviderExecutionRequest,
-  settings: Record<string, unknown>,
+  settings: CodexTurnSettings,
 ): string | null {
   const selected = normalizeString(request.configuration.model)
-    ?? normalizeString(settings.model);
+    ?? normalizeString(settings.selection.model);
   if (!selected) return null;
   const runtimeModel = toCodexRuntimeModelId(selected);
-  const enabled = getCodexModelOptions(settings).some(
+  const enabled = getCodexModelOptions(settings.codex).some(
     option => toCodexRuntimeModelId(option.value) === runtimeModel,
   );
   return enabled ? runtimeModel : null;
@@ -67,17 +71,17 @@ export function resolveCodexTurnModel(
 
 export function resolveCodexTurnReasoningEffort(
   request: ProviderExecutionRequest,
-  settings: Record<string, unknown>,
+  settings: CodexTurnSettings,
   model: string,
 ): string | null {
   if (request.configuration.reasoning === null) return null;
-  const codexSettings = getCodexProviderSettings(settings);
+  const codexSettings = settings.codex;
   const modelMetadata = findCodexModel(codexSettings.discoveredModels, model);
   const effort = resolveCodexReasoningEffort(
     modelMetadata,
     codexSettings.enableUltraEffort,
     normalizeString(request.configuration.reasoning)
-      ?? normalizeString(settings.effortLevel),
+      ?? normalizeString(settings.selection.effortLevel),
   );
   if (request.configuration.reasoning !== undefined && (effort !== request.configuration.reasoning
     || (modelMetadata && !getCodexReasoningEffortOptions(modelMetadata, codexSettings.enableUltraEffort)
@@ -93,22 +97,14 @@ export function resolveCodexTurnReasoningEffort(
 export function resolveCodexServiceTier(
   request: ProviderExecutionRequest,
   modelId: string,
-  settings: Record<string, unknown>,
+  settings: CodexTurnSettings,
 ): string | null {
-  const model = findCodexModel(
-    getCodexProviderSettings(settings).discoveredModels,
-    modelId,
-  );
-  return resolveCodexModelServiceTier(model, request.configuration.serviceTier ?? settings.serviceTier);
+  const model = findCodexModel(settings.codex.discoveredModels, modelId);
+  return resolveCodexModelServiceTier(model, request.configuration.serviceTier ?? settings.selection.serviceTier);
 }
 
-export function resolveCodexBaseInstructions(
-  request: ProviderExecutionRequest,
-  promptSettings: SystemPromptSettings,
-): string {
-  const base = request.configuration.systemInstructions.kind === 'explicit'
-    ? request.configuration.systemInstructions.instructions
-    : buildSystemPrompt(promptSettings);
+export function resolveCodexBaseInstructions(request: ProviderExecutionRequest): string {
+  const base = request.configuration.systemInstructions.instructions;
   return request.toolPolicy.kind === 'passive'
     ? `${base}\n\n${PASSIVE_INSTRUCTIONS}`
     : base;
@@ -116,10 +112,10 @@ export function resolveCodexBaseInstructions(
 
 export function resolveCodexTurnPolicy(
   request: ProviderExecutionRequest,
-  settings: Record<string, unknown>,
+  settings: CodexTurnSettings,
 ): CodexPolicy {
   const toolPolicy = request.toolPolicy;
-  if (toolPolicy.kind === 'passive' || toolPolicy.kind === 'read-only' || toolPolicy.kind === 'allow-list') {
+  if (toolPolicy.kind === 'passive' || toolPolicy.kind === 'read-only') {
     return {
       approvalPolicy: 'never',
       approvalsReviewer: 'user',
@@ -127,20 +123,15 @@ export function resolveCodexTurnPolicy(
       sandboxPolicy: strictReadOnlySandbox(),
     };
   }
-  if (toolPolicy.kind === 'unrestricted') {
-    return {
-      approvalPolicy: 'never',
-      approvalsReviewer: 'user',
-      sandbox: 'danger-full-access',
-      sandboxPolicy: { type: 'dangerFullAccess' },
-    };
-  }
 
-  const permissionMode =
-    normalizeString(request.configuration.permissionMode)
-    ?? normalizeString(settings.permissionMode)
-    ?? 'auto-review';
-  const safeMode = getCodexProviderSettings(settings).safeMode;
+  const permissionMode = resolvePermissionMode(
+    CODEX_PERMISSION_MODE_POLICY,
+    normalizeString(request.configuration.permissionMode) ?? settings.selection.permissionMode,
+  );
+  // Keep the sandbox fields: the alternative named 'permissions' profile is exclusive with
+  // sandboxPolicy, and a built-in profile can replace the user's workspace roots and network settings.
+  // Both forms still require a separate approval policy and reviewer.
+  const safeMode = settings.codex.safeMode;
   const sandboxConfig = resolveCodexSandboxConfig(permissionMode, safeMode);
   return sandboxConfig.sandbox === 'danger-full-access'
     ? { ...sandboxConfig, sandboxPolicy: { type: 'dangerFullAccess' } }
@@ -149,7 +140,7 @@ export function resolveCodexTurnPolicy(
 
 /**
  * The sandbox policy a turn must override, given the mode already in effect on the loaded
- * thread. turn/start cannot select a mode, and resuming a loaded thread ignores one, so a
+ * thread. turn/start cannot select a legacy sandbox mode, and resuming a loaded thread ignores one, so a
  * mode switch must restore the policy Codex derives from the user's config for that mode.
  */
 export async function resolveCodexTurnSandboxPolicy(
@@ -186,26 +177,13 @@ export function sandboxModeOf(policy: SandboxPolicy | undefined): string | null 
  */
 export function buildCodexTurnPrompt(
   request: ProviderExecutionRequest,
-  mapRequiredHostPath: (hostPath: string) => string,
   forkCheckpoint?: string,
   replayConversationHistory = false,
 ): string {
-  let prompt = request.input
+  const prompt = appendExecutionContext(request.input
     .filter(block => block.type === 'text')
     .map(block => block.text)
-    .join('\n\n');
-  const context = request.context;
-  prompt = appendSessionReferences(prompt, context?.sessionReferences, mapRequiredHostPath);
-  if (context?.linkedContent) {
-    prompt = context.linkedContent.content === undefined
-      ? appendLinkedContent(prompt, context.linkedContent.path)
-      : appendLinkedContentBody(
-        prompt,
-        context.linkedContent.path,
-        context.linkedContent.content,
-      );
-  }
-  prompt = appendSelectionContexts(prompt, context);
+    .join('\n\n'), request.context);
 
   const history = request.conversationHistory;
   if (!history?.length) return prompt;
@@ -223,24 +201,10 @@ export function buildCodexTurnPrompt(
   }
   if (replayConversationHistory) {
     const historyContext = buildContextFromHistory(history as ChatMessage[]);
-    return buildPromptWithHistoryContext(
-      historyContext || null,
-      prompt,
-      prompt,
-      history as ChatMessage[],
-    );
+    // The envelope lets history parsing show only the visible input of the replayed turn.
+    return historyContext ? buildRecoveryPrompt(historyContext, prompt, history as ChatMessage[]) : prompt;
   }
   return prompt;
-}
-
-function readProviderProjection(
-  settings: Record<string, unknown>,
-  key: string,
-): unknown {
-  const map = settings[key];
-  return map && typeof map === 'object' && !Array.isArray(map)
-    ? (map as Record<string, unknown>).codex
-    : undefined;
 }
 
 function resolveCodexSandboxConfig(

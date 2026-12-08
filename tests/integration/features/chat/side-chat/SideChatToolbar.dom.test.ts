@@ -1,6 +1,8 @@
-/** @jest-environment jsdom */
+/** @vitest-environment jsdom */
 import '@/providers';
 
+import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
+import { createSessionRuntimePool } from '@test/helpers/features/chat/SessionRuntimePoolHarness';
 import { createHarness, releaseSideChatHarnesses, startSideChat } from '@test/helpers/features/chat/SideChatDOMHarness';
 import { fireEvent, waitFor, within } from '@testing-library/dom';
 import { App, Component } from 'obsidian';
@@ -11,30 +13,26 @@ import { destroyTab } from '@/features/chat/tabs/TabLifecycle';
 import { createTabRuntime } from '@/features/chat/tabs/TabRuntimeFactory';
 import { VaultMentionDataProvider } from '@/shared/mention/VaultMentionDataProvider';
 
-const originalResizeObserver = globalThis.ResizeObserver;
-beforeEach(() => {
-  globalThis.ResizeObserver = class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-});
 afterEach(async () => {
-  globalThis.ResizeObserver = originalResizeObserver;
   await releaseSideChatHarnesses();
 });
 
 it('refreshes destination settings when the side panel collapses, expands, and is discarded', async () => {
-  const harness = createHarness();
+  const harness = await createHarness();
   const app = new App();
   Object.assign(app.vault.adapter, { basePath: '/vault' });
-  Object.assign(app.vault, { on: () => ({}), offref: () => undefined });
   const conversation = {
     id: 'conversation-1', providerId: 'claude', selectedModel: 'claude-sonnet-4-5',
     sessionId: 'main-session', messages: harness.tab.state.messages,
   } as Conversation;
-  const plugin = {
-    ...(harness.plugin as ChatFeatureHost),
+  const pool = createSessionRuntimePool(() => plugin);
+  const plugin: ChatFeatureHost = await createChatFeatureHost({
+    executionPersistence: {
+      registerExecutionBinding() {}, releaseExecutionBinding() {},
+      assertConversationExecutionAuthority: async () => undefined,
+      persistExecutionSnapshot: async () => true, recordConversationActivity: async () => undefined,
+    },
+    providerHost: harness.plugin.providerHost, bindSessionTools: harness.plugin.bindSessionTools, projects: harness.plugin.projects, sessionRuntimes: pool,
     app,
     getCommittedSettings: () => plugin.settings,
     settings: {
@@ -47,18 +45,19 @@ it('refreshes destination settings when the side panel collapses, expands, and i
         ] } },
     },
     getActiveEnvironmentVariables: () => '',
-    getConversationSummary(id: string) { return (this as unknown as { getConversationSync: (id: string) => any }).getConversationSync(id); },
-    getConversationSync: () => conversation,
-    getConversationList: () => [conversation],
-  } as unknown as ChatFeatureHost;
+    getConversationSummary: () => ({ ...conversation, messageCount: conversation.messages.length, preview: '' }),
+    getConversationMetadata: () => conversation,
+    getConversationList: () => [{ ...conversation, messageCount: conversation.messages.length, preview: '' }],
+  });
   const tab = await createTabRuntime({
     plugin,
-    component: Object.assign(new Component(), { registerDomEvent: () => undefined, registerEvent: () => undefined }) as never,
+    component: new Component(),
     containerEl: document.body.appendChild(document.createElement('div')),
     mentionDataProvider: new VaultMentionDataProvider(plugin.app),
     conversation,
     getProviderCatalogConfig: () => null,
     isRuntimeLive: () => true,
+    openConversation: async () => {}, startNewConversation: async () => {},
   });
   tab.state.messages = conversation.messages;
   const side = tab.controllers.sideChatController;
@@ -111,7 +110,7 @@ it('refreshes destination settings when the side panel collapses, expands, and i
 });
 
 it('side usage must carry the side model when native usage omits model', async () => {
-  const harness = createHarness({ settings: {
+  const harness = await createHarness({ settings: {
     model: 'claude-opus-4-6', settingsProvider: 'claude',
     savedProviderModel: { claude: 'claude-opus-4-6' },
     providerConfigs: { claude: { enabled: true, visibleModels: ['claude-sonnet-4-5', 'claude-opus-4-6'] } },

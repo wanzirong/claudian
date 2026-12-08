@@ -1,26 +1,33 @@
 import { randomUUID } from 'node:crypto';
-import * as fs from 'node:fs';
+import type { Dirent } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { buildImageAttachmentFromBase64 } from '@/core/execution/imageAttachment';
 import { extractUserQuery } from '@/core/prompt/promptContext';
+import { decodeRecoveryPrompt, unwrapRecoveryPrompt } from '@/core/prompt/recoveryPrompt';
+import { decodeSessionMessage } from '@/core/session-tools/sessionMessageEnvelope';
 import { resolveToolDiffData } from '@/core/tools/toolDiff';
+import { isSessionTool } from '@/core/tools/toolNames';
+import { forEachJSONLLine } from '@/utils/jsonlFile';
+import { findLastJSONLLine } from '@/utils/jsonlTail';
 
 import { isWriteEditTool } from '../../../core/tools/toolNames';
 import type { ChatMessage, ContentBlock, ImageAttachment, ToolCallInfo, TurnStats } from '../../../core/types';
-import { createTurnStats, isTokenCount } from '../../../core/types';
+import { createTurnStats, isTokenCount, settleInterruptedTurn } from '../../../core/types';
 import { encodePiModelId } from '../models';
 import { getPiCustomMessageDisplayText } from '../normalization/piCustomMessageNormalization';
+import { getPiTerminalErrorMessage, getPiUnrunToolResult } from '../normalization/piEventNormalization';
+import { PI_PEEPS_RUN_ENTRY_TYPE, PiPeepsSubagents } from '../normalization/PiPeepsSubagents';
 import {
   extractPiToolResultText,
+  extractPiToolTextContent,
   normalizePiToolInput,
   normalizePiToolName,
   normalizePiToolResultDetails,
 } from '../normalization/piToolNormalization';
 import type { PiTreeCursor } from '../types';
-import { decodePiRecoveryPrompt } from './PiRecoveryPromptCodec';
 
 export interface PiSessionEntry {
   id?: string;
@@ -43,6 +50,8 @@ export interface ParsePiSessionContentOptions {
 }
 
 export interface CreatePiForkSessionFileOptions {
+  /** Native parent path for the written header; returned locators stay host-side. */
+  parentSession?: string;
   now?: Date;
   sessionDir?: string;
   sessionId?: string;
@@ -55,17 +64,6 @@ export interface CreatedPiForkSessionFile {
   sessionFile: string;
   sessionId: string;
 }
-
-interface PiForkRollbackOwnership {
-  flight: Promise<void> | null;
-  readonly parentSession: string;
-  readonly sessionFile: string;
-}
-
-const rollbackEligibleForkTargets = new WeakMap<
-  CreatedPiForkSessionFile,
-  PiForkRollbackOwnership
->();
 
 export function parsePiSessionContent(
   content: string | ParsedPiSessionEntries,
@@ -155,7 +153,9 @@ export function getPiConversationBranches(entries: readonly PiSessionEntry[]): R
     while (parent && !visited.has(parent)) {
       visited.add(parent);
       const ancestor = byId.get(parent);
-      if (!ancestor || ancestor.message || ancestor.type === 'branch_summary') break;
+      // System messages patch the prompt or tools between prompts; like model changes, they are configuration.
+      const conversation = ancestor?.message && getString(ancestor.message.role) !== 'system';
+      if (!ancestor || conversation || ancestor.type === 'branch_summary') break;
       parent = ancestor.parentId;
     }
     const group = groups.get(parent) ?? [];
@@ -170,14 +170,31 @@ export function resolvePiTreeCursor(entries: PiSessionEntry[], cursor: PiTreeCur
   const latest = entries.at(-1)?.id;
   if (!cursor.appendId || !latest || latest === cursor.appendId) return cursor;
   if (!entries.some(entry => entry.id === cursor.appendId)) throw new Error('Pi branch history changed since navigation.');
-  const path = resolvePiActivePath(entries, latest);
-  if (cursor.leafId !== null && !path.some(entry => entry.id === cursor.leafId)) return cursor;
+  if (cursor.leafId !== null && !descendsFrom(entries, latest, cursor.leafId)) return cursor;
   return { targetId: latest, leafId: latest, appendId: latest };
 }
 
+/**
+ * The leaf a saved turn leaf has moved to: the latest entry when it continues that leaf, as a turn appended
+ * by another Pi client does; otherwise the saved leaf, whose branch the latest entry left.
+ */
+export function followPiLeafAppends(entries: PiSessionEntry[], leafId: string): string {
+  const latest = entries.at(-1)?.id;
+  return latest && latest !== leafId && descendsFrom(entries, latest, leafId) ? latest : leafId;
+}
+
+function descendsFrom(entries: PiSessionEntry[], descendantId: string, ancestorId: string): boolean {
+  return resolvePiActivePath(entries, descendantId).some(entry => entry.id === ancestorId);
+}
+
+/**
+ * The model selection a branch records, as Pi's getBranchSelection resolves it: the latest model change or
+ * physical response, except that a model change naming a virtual model holds over the responses it routed.
+ */
 export function parsePiSessionModel(
   content: string | ParsedPiSessionEntries,
-  leafEntryId?: string | null,
+  leafEntryId: string | null | undefined,
+  isVirtualModel: (encodedId: string) => boolean,
 ): string | null {
   if (leafEntryId === null) return null;
   const parsed = typeof content === 'string' ? parsePiSessionEntries(content) : content;
@@ -190,57 +207,110 @@ export function parsePiSessionModel(
   }
   const entries = resolvePiActivePath(parsed.entries, persistedLeafEntryId);
   let selection: string | null = null;
+  let modelChange: string | null = null;
   for (const entry of entries) {
+    // A failed routing leaves the virtual model on its response, which names no physical model.
+    if (getString(entry.message?.api) === PI_VIRTUAL_MODEL_API) continue;
     const provider = getString(entry.raw.provider)
       ?? getString(entry.message?.provider);
     const modelId = getString(entry.raw.modelId)
       ?? getString(entry.message?.model);
     if (provider && modelId) {
-      selection = encodePiModelId(provider, modelId);
+      const model = encodePiModelId(provider, modelId);
+      if (entry.type === 'model_change') modelChange = model;
+      selection = entry.type !== 'model_change' && modelChange && isVirtualModel(modelChange) ? modelChange : model;
     }
   }
   return selection;
 }
 
+/** API id of Pi's virtual catalog entries (Pi 0.99+). */
+export const PI_VIRTUAL_MODEL_API = 'pi-virtual';
+
 export function parsePiSessionEntries(content: string): ParsedPiSessionEntries {
-  const entries: PiSessionEntry[] = [];
-  let header: Record<string, unknown> | null = null;
-
+  const parsed: ParsedPiSessionEntries = { entries: [], header: null };
   for (const line of content.split(/\r?\n/)) {
-    if (!line.trim()) {
-      continue;
-    }
+    addPiSessionLine(parsed, line);
+  }
+  return parsed;
+}
 
-    let record: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (!isPlainObject(parsed)) {
-        continue;
-      }
-      record = parsed;
-    } catch {
-      continue;
-    }
+/** Streams a native session file so transcripts larger than one JavaScript string stay readable. */
+export async function readPiSessionEntries(sessionFile: string): Promise<ParsedPiSessionEntries> {
+  const parsed: ParsedPiSessionEntries = { entries: [], header: null };
+  await forEachJSONLLine(sessionFile, (line) => {
+    addPiSessionLine(parsed, line);
+  });
+  return parsed;
+}
 
-    const type = getString(record.type) ?? getString(record.kind) ?? '';
-    if (type === 'session') {
-      header = record;
-      continue;
-    }
+/**
+ * Whether a native session file has an entry with this ID, as `readPiSessionEntries` would list it. Checkpoints
+ * are usually recent, so the file is read back from its end and the read stops at the first match; a match
+ * beyond the tail window is found reading forward. Read failures reject.
+ */
+export async function hasPiSessionEntry(sessionFile: string, entryId: string): Promise<boolean> {
+  // Pi writes with JSON.stringify, which keeps such an ID verbatim, so other lines cannot hold it.
+  const verbatim = /^[\w-]+$/.test(entryId);
+  const isEntry = (line: string): boolean => {
+    if (verbatim && !line.includes(entryId)) return false;
+    const record = parsePiSessionRecord(line);
+    return !!record && getPiRecordType(record) !== 'session' && getString(record.id) === entryId;
+  };
+  // Compressed files only stream forward.
+  if (!sessionFile.endsWith('.zst')) {
+    const tail = await findLastJSONLLine(sessionFile, line => (isEntry(line) ? true : null));
+    if (tail?.kind === 'found') return true;
+    if (tail?.kind === 'absent') return false;
+  }
+  let found = false;
+  await forEachJSONLLine(sessionFile, (line) => {
+    if (!isEntry(line)) return;
+    found = true;
+    return false;
+  });
+  return found;
+}
 
-    const message = getRecord(record.message) ?? getRecord(record.data) ?? inferMessageRecord(record);
-    entries.push({
-      ...(getString(record.id) ? { id: getString(record.id)! } : {}),
-      ...(message ? { message } : {}),
-      ...(getString(record.parentId) ?? getString(record.parent_id)
-        ? { parentId: (getString(record.parentId) ?? getString(record.parent_id))! }
-        : {}),
-      raw: record,
-      type,
-    });
+function parsePiSessionRecord(line: string): Record<string, unknown> | null {
+  if (!line.trim()) return null;
+  try {
+    const value = JSON.parse(line) as unknown;
+    return isPlainObject(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function getPiRecordType(record: Record<string, unknown>): string {
+  return getString(record.type) ?? getString(record.kind) ?? '';
+}
+
+function addPiSessionLine(parsed: ParsedPiSessionEntries, line: string): void {
+  const record = parsePiSessionRecord(line);
+  if (!record) {
+    return;
   }
 
-  return { entries, header };
+  const type = getPiRecordType(record);
+  if (type === 'session') {
+    parsed.header = record;
+    return;
+  }
+
+  // A custom entry's `data` is extension state, never part of the conversation.
+  const message = getRecord(record.message)
+    ?? (type === 'custom' ? undefined : getRecord(record.data))
+    ?? inferMessageRecord(record);
+  parsed.entries.push({
+    ...(getString(record.id) ? { id: getString(record.id)! } : {}),
+    ...(message ? { message } : {}),
+    ...(getString(record.parentId) ?? getString(record.parent_id)
+      ? { parentId: (getString(record.parentId) ?? getString(record.parent_id))! }
+      : {}),
+    raw: record,
+    type,
+  });
 }
 
 export async function readPiSessionHeader(
@@ -359,19 +429,15 @@ function includePiGraphPathEntries(
   const activeIds = new Set(activePath.map(entry => entry.id).filter((id): id is string => !!id));
   const activeToolCallIds = collectToolCallIds(activePath);
   return entries.filter((entry) => {
-    if (isToolResultEntry(entry)) {
-      const toolCallId = getToolResultCallId(entry);
-      return (!!toolCallId && activeToolCallIds.has(toolCallId))
-        || (!!entry.id && activeIds.has(entry.id))
-        || (!!entry.parentId && activeIds.has(entry.parentId));
-    }
+    // Tool results are ordinary tree entries; one off the leaf-to-root walk belongs to another branch.
     if (entry.id) {
       return activeIds.has(entry.id);
     }
     if (entry.parentId && activeIds.has(entry.parentId)) {
       return true;
     }
-    return false;
+    const toolCallId = isToolResultEntry(entry) ? getToolResultCallId(entry) : null;
+    return !!toolCallId && activeToolCallIds.has(toolCallId);
   });
 }
 
@@ -393,13 +459,67 @@ function includePiLinearPathEntries(
   });
 }
 
+/**
+ * Pending forks saved before replies were checkpointed at their last tool result name the assistant entry
+ * that made the calls. Follows such a checkpoint along its unbranched descendants.
+ */
+export function resolvePiForkCheckpoint(entries: readonly PiSessionEntry[], resumeAt: string): string {
+  const assistant = entries.find(entry => entry.id === resumeAt);
+  return assistant && isAssistantMessageEntry(assistant)
+    ? followPiReplyCheckpoint(assistant, resumeAt, unbranchedPiDescendants(entries, resumeAt))
+    : resumeAt;
+}
+
+/** A branch makes which results belong to an entry ambiguous, so the walk ends there. */
+function* unbranchedPiDescendants(entries: readonly PiSessionEntry[], id: string): Generator<PiSessionEntry> {
+  let current = id;
+  for (;;) {
+    const children = entries.filter(entry => entry.parentId === current);
+    const [child] = children;
+    if (children.length !== 1 || !child.id) return;
+    yield child;
+    current = child.id;
+  }
+}
+
+/**
+ * A reply's fork checkpoint is its assistant entry, moved over the results of that entry's tool batch that
+ * follow it, as when a terminating batch ends the run. A later assistant entry starts its own reply.
+ */
+function followPiReplyCheckpoint(assistant: PiSessionEntry, assistantId: string, following: Iterable<PiSessionEntry>): string {
+  const message = assistant.message ?? assistant.raw;
+  const callIds = new Set(extractAssistantToolCalls(message.content ?? message.parts ?? message.blocks).map(call => call.id));
+  let checkpoint = assistantId;
+  for (const entry of following) {
+    const step = stepPiReplyCheckpoint(entry, id => callIds.has(id));
+    if (step === 'end' || !entry.id) break;
+    if (step === 'result') checkpoint = entry.id;
+  }
+  return checkpoint;
+}
+
+/** A result of the batch moves a checkpoint; state that extensions and settings changes record between results passes. */
+function stepPiReplyCheckpoint(entry: PiSessionEntry, isBatchCall: (callId: string) => boolean): 'result' | 'pass' | 'end' {
+  if (isToolResultEntry(entry)) {
+    const callId = getToolResultCallId(entry);
+    return callId && isBatchCall(callId) ? 'result' : 'end';
+  }
+  return PI_UNDISPLAYED_STATE_ENTRY_TYPES.has(entry.type) ? 'pass' : 'end';
+}
+
+/** Entries that record extension, settings, session metadata or usage between a batch's results without adding a message. */
+const PI_UNDISPLAYED_STATE_ENTRY_TYPES = new Set(['custom', 'label', 'model_change', 'session_info', 'thinking_level_change', 'usage']);
+
+/** UTF-16 code units buffered per fork-file write, about 1–3 MB of UTF-8. */
+const PI_FORK_WRITE_CHUNK_LENGTH = 1024 * 1024;
+
 export async function createPiForkSessionFile(
   sourceSessionFile: string,
-  resumeAt: string,
+  savedResumeAt: string,
   options: CreatePiForkSessionFileOptions = {},
 ): Promise<CreatedPiForkSessionFile> {
-  const sourceContent = await fsp.readFile(sourceSessionFile, 'utf-8');
-  const parsed = parsePiSessionEntries(sourceContent);
+  const parsed = await readPiSessionEntries(sourceSessionFile);
+  const resumeAt = resolvePiForkCheckpoint(parsed.entries, savedResumeAt);
   const branchEntries = resolvePiEntryPath(parsed.entries, resumeAt);
   if (branchEntries.length === 0) {
     throw new Error(`Pi fork checkpoint not found: ${resumeAt}`);
@@ -422,60 +542,59 @@ export async function createPiForkSessionFile(
     id: sessionId,
     timestamp: timestampText,
     cwd: options.targetCwd ?? sourceCwd,
-    parentSession: sourceSessionFile,
+    parentSession: options.parentSession ?? sourceSessionFile,
   };
-  const lines = [
-    JSON.stringify(header),
-    ...branchEntries.map(entry => JSON.stringify(entry.raw)),
-  ];
 
   await fsp.mkdir(sessionDir, { recursive: true });
-  await fsp.writeFile(sessionFile, `${lines.join('\n')}\n`, { flag: 'wx' });
+  // Write in bounded chunks of whole records: a long branch can exceed one JavaScript string.
+  const handle = await fsp.open(sessionFile, 'wx');
+  try {
+    let chunk: string[] = [];
+    let chunkLength = 0;
+    // FileHandle.writeFile continues from the current position until every byte is written.
+    const flush = async (): Promise<void> => {
+      if (chunk.length === 0) return;
+      await handle.writeFile(chunk.join(''));
+      chunk = [];
+      chunkLength = 0;
+    };
+    for (const record of [header, ...branchEntries.map(entry => entry.raw)]) {
+      const line = `${JSON.stringify(record)}\n`;
+      // A record larger than a chunk goes out alone.
+      if (chunkLength + line.length > PI_FORK_WRITE_CHUNK_LENGTH) await flush();
+      chunk.push(line);
+      chunkLength += line.length;
+    }
+    await flush();
+  } finally {
+    await handle.close();
+  }
 
-  const created = {
+  return {
     leafEntryId: resumeAt,
     parentSession: sourceSessionFile,
     sessionFile,
     sessionId,
   };
-  rollbackEligibleForkTargets.set(created, {
-    flight: null,
-    parentSession: sourceSessionFile,
-    sessionFile,
-  });
-  return created;
 }
 
 export async function rollbackCreatedPiForkSessionFile(
   created: CreatedPiForkSessionFile,
 ): Promise<void> {
-  const ownership = rollbackEligibleForkTargets.get(created);
-  if (!ownership) {
-    throw new Error('Pi fork rollback target is not owned by this process.');
-  }
-  if (!ownership.flight) {
-    ownership.flight = (async () => {
-      if (path.resolve(ownership.sessionFile) === path.resolve(ownership.parentSession)) {
-        throw new Error('Pi fork rollback cannot remove the source session.');
-      }
-      await fsp.unlink(ownership.sessionFile);
-      rollbackEligibleForkTargets.delete(created);
-    })();
-  }
-  return ownership.flight;
+  await fsp.unlink(created.sessionFile);
 }
 
-export function findPiSessionFile(
+export async function findPiSessionFile(
   sessionIdOrFile: string,
   cwd?: string | null,
   sessionDir?: string | null,
-): string | null {
+): Promise<string | null> {
   const trimmed = sessionIdOrFile.trim();
   if (!trimmed) {
     return null;
   }
 
-  if (path.isAbsolute(trimmed) && fileExists(trimmed)) {
+  if (path.isAbsolute(trimmed) && await fileExists(trimmed)) {
     return trimmed;
   }
 
@@ -487,11 +606,11 @@ export function findPiSessionFile(
 
   for (const root of roots) {
     const direct = path.join(root, trimmed.endsWith('.jsonl') ? trimmed : `${trimmed}.jsonl`);
-    if (fileExists(direct)) {
+    if (await fileExists(direct)) {
       return direct;
     }
 
-    const found = findSessionFileInRoot(root, trimmed);
+    const found = await findSessionFileInRoot(root, trimmed);
     if (found) {
       return found;
     }
@@ -501,20 +620,20 @@ export function findPiSessionFile(
 }
 
 /** Searches exactly one caller-owned root without adding implicit fallback roots. */
-export function findPiSessionFileInRoot(
+export async function findPiSessionFileInRoot(
   sessionId: string,
   root: string,
-): string | null {
+): Promise<string | null> {
   const trimmed = sessionId.trim();
   if (!trimmed || path.isAbsolute(trimmed) || /[\\/]/.test(trimmed)) {
     return null;
   }
 
   const direct = path.join(root, trimmed.endsWith('.jsonl') ? trimmed : `${trimmed}.jsonl`);
-  if (fileExists(direct)) {
+  if (await fileExists(direct)) {
     return direct;
   }
-  return findSessionFileInRoot(root, trimmed);
+  return await findSessionFileInRoot(root, trimmed);
 }
 
 function mapPiSessionEntries(
@@ -525,20 +644,54 @@ function mapPiSessionEntries(
   let turnStartedAt: number | undefined;
   // An extension message outside a prompted turn starts an automatic response.
   let promptedTurnOpen = false;
+  // Pi records no turn ID: a prompt, or a notice while no turn runs, starts the next turn,
+  // which a tool call keeps running. `turnStart` is its first message.
+  let turnStart = 0;
+  let turnRunning = false;
   const stats = new PiTurnStats();
+  const toolCalls = new PiReplayToolCalls();
+  let pendingError: { message: ChatMessage; text: string } | undefined;
+  const flushPendingError = (): void => {
+    if (!pendingError) return;
+    const content = `\n\n**Error:** ${pendingError.text}`;
+    pendingError.message.content += content;
+    (pendingError.message.contentBlocks ??= []).push({ type: 'text', content });
+    pendingError = undefined;
+  };
 
   for (const entry of entries) {
-    const mapped = mapPiSessionEntry(entry, messages, syntheticIdNamespace);
+    // Native triggers start turns even when their notification is hidden.
+    if (entry.type === 'custom_message' && !turnRunning) {
+      flushPendingError();
+      turnStart = messages.length;
+      turnRunning = true;
+    }
+    const mapped = mapPiSessionEntry(entry, messages, toolCalls, syntheticIdNamespace);
+    const reply = messages.at(-1);
+    if (!mapped && entry.id && reply?.role === 'assistant' && reply.toolCalls?.length
+      && stepPiReplyCheckpoint(entry, id => toolCalls.isIn(reply, id)) === 'result') {
+      reply.assistantMessageId = entry.id;
+    }
     if (mapped) {
-      if (entry.type === 'custom_message' && !promptedTurnOpen) mapped.isAutomaticResponse = true;
+      if (mapped.role === 'user') flushPendingError();
+      if (!promptedTurnOpen && (entry.type === 'custom_message'
+        || (isAssistantMessageEntry(entry) && turnRunning && messages.length === turnStart))) {
+        mapped.isAutomaticResponse = true;
+      }
       const previous = messages[messages.length - 1];
       // Results steered into a prompted turn stay in its response, as live output renders them.
       const continuesResponse = isAssistantMessageEntry(entry)
         || (entry.type === 'custom_message' && promptedTurnOpen);
-      if (continuesResponse && canMergeAssistantContinuation(previous, mapped)) {
-        mergeAssistantContinuation(previous, mapped);
+      if (continuesResponse && messages.length > turnStart && canMergeAssistantContinuation(previous, mapped)) {
+        mergeAssistantContinuation(previous, mapped, toolCalls);
       } else {
+        if (mapped.role === 'user' || (mapped.isAutomaticResponse && !turnRunning)) {
+          turnStart = messages.length + (mapped.role === 'user' ? 1 : 0);
+          turnRunning = true;
+        }
+        if (mapped.role === 'assistant') mapped.turnId = `pi-turn-${turnStart}`;
         messages.push(mapped);
+        if (mapped.toolCalls) toolCalls.add(mapped, mapped.toolCalls);
       }
 
       const nativeMessage = entry.message ?? entry.raw;
@@ -551,6 +704,13 @@ function mapPiSessionEntries(
         turnStartedAt = undefined;
       } else if (isAssistantMessageEntry(entry)) {
         const stopReason = getString(nativeMessage.stopReason);
+        const error = getPiTerminalErrorMessage({ type: 'message_end', message: nativeMessage });
+        if (error) {
+          pendingError = { message: messages[messages.length - 1], text: error };
+        } else if (stopReason === 'stop' || stopReason === 'length' || stopReason === 'aborted') {
+          // A retry can recover after overflow compaction without a new prompt.
+          pendingError = undefined;
+        }
         // Pi's inner assistant timestamp is generation start; the entry is written on completion.
         const completedAt = parseTimestamp(entry.raw.timestamp);
         if ((stopReason === 'stop' || stopReason === 'length')
@@ -559,15 +719,60 @@ function mapPiSessionEntries(
           messages[messages.length - 1].completedAt = completedAt;
           messages[messages.length - 1].durationSeconds = Math.floor((completedAt - turnStartedAt) / 1_000);
         }
+        // A user Stop ends the turn as `aborted`; its `errorMessage` is not a failure to show.
+        if (stopReason === 'aborted') settleAbortedTurn(messages.slice(turnStart));
         if (stopReason && stopReason !== 'toolUse') {
           promptedTurnOpen = false;
           turnStartedAt = undefined;
+          turnRunning = false;
         }
       }
     }
   }
 
+  flushPendingError();
+  applyPiPeepsSubagents(entries, messages);
   return messages;
+}
+
+/** The messages a stopped turn displayed as settle as one interrupted response. */
+function settleAbortedTurn(turn: ChatMessage[]): void {
+  const segments = turn.filter(message => message.role === 'assistant');
+  settleInterruptedTurn(segments);
+  const last = segments.at(-1);
+  if (last) last.isInterrupt = true;
+}
+
+/** Peeps answers arrive after the turn that started the work; attach them to its tool call. */
+function applyPiPeepsSubagents(entries: PiSessionEntry[], messages: ChatMessage[]): void {
+  const peeps = new PiPeepsSubagents();
+  for (const entry of entries) {
+    const message = entry.message ?? entry.raw;
+    const timestamp = parseTimestamp(entry.raw.timestamp);
+    if (entry.type === 'custom_message') {
+      peeps.customMessage(entry.raw, timestamp);
+    } else if (entry.type === 'custom' && entry.raw.customType === PI_PEEPS_RUN_ENTRY_TYPE) {
+      peeps.runEntry(entry.raw.data);
+    } else if (isToolResultEntry(entry)) {
+      const toolCallId = getToolResultCallId(entry);
+      if (toolCallId) {
+        peeps.toolEnded(toolCallId, {
+          details: message.details,
+          isError: message.isError === true,
+          text: extractPiToolTextContent(message.content),
+        });
+      }
+    } else if (isAssistantMessageEntry(entry) && getPiUnrunToolResult(message) === null) {
+      // A spawn in a reply Pi never ran started no child.
+      for (const toolCall of extractAssistantToolCalls(message.content ?? message.parts ?? message.blocks)) {
+        peeps.toolStarted(toolCall.id, toolCall.name, toolCall.input, timestamp);
+      }
+    }
+  }
+  for (const toolCall of messages.flatMap(message => message.toolCalls ?? [])) {
+    const subagent = peeps.get(toolCall.id);
+    if (subagent) toolCall.subagent = subagent;
+  }
 }
 
 /** Account on the resolved native branch; tool results never contribute usage. */
@@ -609,6 +814,16 @@ export function getPiTurnStats(entries: PiSessionEntry[], assistantId: string | 
   return undefined;
 }
 
+/** The fork checkpoint of the reply that ends a native path, by the rule replay applies to each reply. */
+export function findPiReplyCheckpointId(entries: readonly PiSessionEntry[]): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const assistant = entries[index];
+    if (!isAssistantMessageEntry(assistant)) continue;
+    return assistant.id ? followPiReplyCheckpoint(assistant, assistant.id, entries.slice(index + 1)) : null;
+  }
+  return null;
+}
+
 function isAssistantMessageEntry(entry: PiSessionEntry): boolean {
   const message = entry.message ?? entry.raw;
   return (getString(message.role) ?? inferRole(entry.type)) === 'assistant';
@@ -628,32 +843,54 @@ function canMergeAssistantContinuation(
     && !isBoundaryMessage(next);
 }
 
-function mergeAssistantContinuation(target: ChatMessage, source: ChatMessage): void {
+/** Appends in place: a long agentic turn merges thousands of continuations into one message. */
+function mergeAssistantContinuation(target: ChatMessage, source: ChatMessage, toolCalls: PiReplayToolCalls): void {
   target.content += source.content;
   target.assistantMessageId = source.assistantMessageId ?? target.assistantMessageId;
 
   if (source.contentBlocks && source.contentBlocks.length > 0) {
-    target.contentBlocks = [
-      ...(target.contentBlocks ?? []),
-      ...source.contentBlocks,
-    ];
+    const blocks = target.contentBlocks ??= [];
+    for (const block of source.contentBlocks) blocks.push(block);
   }
 
   if (source.toolCalls && source.toolCalls.length > 0) {
-    const existingToolIds = new Set(target.toolCalls?.map(toolCall => toolCall.id) ?? []);
-    const newToolCalls = source.toolCalls.filter(toolCall => !existingToolIds.has(toolCall.id));
+    const newToolCalls = source.toolCalls.filter(toolCall => !toolCalls.isIn(target, toolCall.id));
     if (newToolCalls.length > 0) {
-      target.toolCalls = [
-        ...(target.toolCalls ?? []),
-        ...newToolCalls,
-      ];
+      const calls = target.toolCalls ??= [];
+      for (const toolCall of newToolCalls) calls.push(toolCall);
+      toolCalls.add(target, newToolCalls);
     }
+  }
+}
+
+/**
+ * The tool calls replay has emitted, by ID, for the message that is latest when each is added. A result
+ * settles the call in the latest message that made it, and the first such call within that message.
+ */
+class PiReplayToolCalls {
+  readonly #byId = new Map<string, { call: ToolCallInfo; message: ChatMessage }>();
+
+  /** Records calls just appended to `message`, which must be the latest replayed message. */
+  add(message: ChatMessage, calls: readonly ToolCallInfo[]): void {
+    for (let index = calls.length - 1; index >= 0; index--) {
+      this.#byId.set(calls[index].id, { call: calls[index], message });
+    }
+  }
+
+  get(id: string): ToolCallInfo | undefined {
+    return this.#byId.get(id)?.call;
+  }
+
+  /** Whether `message`, the latest replayed message, made a call with this ID. */
+  isIn(message: ChatMessage, id: string): boolean {
+    return this.#byId.get(id)?.message === message;
   }
 }
 
 function mapPiSessionEntry(
   entry: PiSessionEntry,
   messages: ChatMessage[],
+  toolCalls: PiReplayToolCalls,
   syntheticIdNamespace?: string,
 ): ChatMessage | null {
   const message = entry.message ?? entry.raw;
@@ -662,9 +899,9 @@ function mapPiSessionEntry(
 
   if (role === 'user') {
     const rawContent = extractTextContent(message.content ?? message.text ?? message.message);
-    const recoveryPrompt = decodePiRecoveryPrompt(rawContent);
-    const content = recoveryPrompt?.currentInput ?? (recoveryPrompt ? '' : rawContent);
-    const displayContent = extractPiSkillDisplayContent(content);
+    const content = unwrapRecoveryPrompt(rawContent);
+    const sessionMessage = decodeSessionMessage(content);
+    const displayContent = sessionMessage?.text ?? extractPiSkillDisplayContent(content);
     const messageId = entry.id ?? createSyntheticPiMessageId(
       'user',
       messages.length,
@@ -679,6 +916,7 @@ function mapPiSessionEntry(
     }
     return {
       content,
+      ...(sessionMessage ? { sessionMessage: { from: sessionMessage.from, sessionId: sessionMessage.sessionId } } : {}),
       ...(displayContent ? { displayContent } : {}),
       id: messageId,
       ...(images.length > 0 ? { images } : {}),
@@ -691,6 +929,14 @@ function mapPiSessionEntry(
   if (role === 'assistant') {
     const contentBlocks = extractAssistantContentBlocks(message.content ?? message.parts ?? message.blocks);
     const toolCalls = extractAssistantToolCalls(message.content ?? message.parts ?? message.blocks);
+    // Live turns fail the calls of a reply Pi never ran with the same result.
+    const unrunResult = getPiUnrunToolResult(message);
+    if (unrunResult !== null) {
+      for (const toolCall of toolCalls) {
+        toolCall.status = 'error';
+        if (unrunResult) toolCall.result = unrunResult;
+      }
+    }
     const text = contentBlocks
       .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
       .map(block => block.content)
@@ -712,7 +958,7 @@ function mapPiSessionEntry(
   }
 
   if (isToolResultEntry(entry)) {
-    applyToolResult(messages, entry);
+    applyToolResult(toolCalls, entry);
     return null;
   }
 
@@ -773,7 +1019,7 @@ function mapPiSessionEntry(
 
 function isHiddenPiRecoveryInput(message: Record<string, unknown>, hasImages?: boolean): boolean {
   const content = extractTextContent(message.content ?? message.text ?? message.message);
-  if (decodePiRecoveryPrompt(content)?.currentInput !== null) return false;
+  if (decodeRecoveryPrompt(content)?.currentInput !== null) return false;
   return !(hasImages ?? (extractUserImages(message.content ?? message.parts ?? message.blocks, 'recovery').length > 0));
 }
 
@@ -889,6 +1135,7 @@ function extractAssistantToolCalls(value: unknown): ToolCallInfo[] {
       input: normalizePiToolInput(part.input ?? part.arguments ?? part.args, name),
       name,
       status: 'running',
+      ...(isSessionTool(name) ? { providerPayload: { rawName } } : {}),
     }];
   });
 }
@@ -923,38 +1170,30 @@ function getToolResultCallId(entry: PiSessionEntry): string | null {
     ?? getString(entry.raw.id);
 }
 
-function applyToolResult(messages: ChatMessage[], entry: PiSessionEntry): void {
+function applyToolResult(toolCalls: PiReplayToolCalls, entry: PiSessionEntry): void {
   const toolCallId = getToolResultCallId(entry);
-  if (!toolCallId) {
+  const toolCall = toolCallId ? toolCalls.get(toolCallId) : undefined;
+  if (!toolCall) {
     return;
   }
 
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const chatMessage = messages[index];
-    const toolCall = chatMessage.toolCalls?.find(call => call.id === toolCallId);
-    if (!toolCall) {
-      continue;
+  const resultMessage = entry.message ?? entry.raw;
+  toolCall.status = resultMessage.error === true || resultMessage.isError === true ? 'error' : 'completed';
+  toolCall.result = extractPiToolResultText(toolCall.name, resultMessage.result ?? resultMessage.content ?? resultMessage.output);
+  const details = normalizePiToolResultDetails(toolCall.name, resultMessage, getNestedCallArguments(resultMessage));
+  toolCall.resultFormat = details?.resultFormat;
+  if (details?.resultImages) toolCall.resultImages = details.resultImages;
+  if (details?.webSearchResults) {
+    toolCall.webSearchResults = details.webSearchResults;
+  }
+  if (details?.scriptToolCalls) {
+    toolCall.scriptToolCalls = details.scriptToolCalls;
+  }
+  if (toolCall.status === 'completed' && isWriteEditTool(toolCall.name)) {
+    const diffData = resolveToolDiffData(details?.diff, toolCall);
+    if (diffData) {
+      toolCall.diffData = diffData;
     }
-
-    const resultMessage = entry.message ?? entry.raw;
-    toolCall.status = resultMessage.error === true || resultMessage.isError === true ? 'error' : 'completed';
-    toolCall.result = extractPiToolResultText(toolCall.name, resultMessage.result ?? resultMessage.content ?? resultMessage.output);
-    const details = normalizePiToolResultDetails(toolCall.name, resultMessage, getNestedCallArguments(resultMessage));
-    toolCall.resultFormat = details?.resultFormat;
-    if (details?.resultImages) toolCall.resultImages = details.resultImages;
-    if (details?.webSearchResults) {
-      toolCall.webSearchResults = details.webSearchResults;
-    }
-    if (details?.scriptToolCalls) {
-      toolCall.scriptToolCalls = details.scriptToolCalls;
-    }
-    if (toolCall.status === 'completed' && isWriteEditTool(toolCall.name)) {
-      const diffData = resolveToolDiffData(details?.diff, toolCall);
-      if (diffData) {
-        toolCall.diffData = diffData;
-      }
-    }
-    return;
   }
 }
 
@@ -1009,34 +1248,55 @@ function extractTextContent(value: unknown): string {
   return '';
 }
 
-function findSessionFileInRoot(root: string, sessionId: string): string | null {
-  try {
-    const entries = fs.readdirSync(root, { withFileTypes: true });
-    for (const entry of entries) {
-      const candidate = path.join(root, entry.name);
-      if (entry.isDirectory()) {
-        const nested = findSessionFileInRoot(candidate, sessionId);
-        if (nested) {
-          return nested;
-        }
-      } else if (
-        entry.isFile()
-        && entry.name.endsWith('.jsonl')
-        && entry.name.includes(sessionId)
-      ) {
-        return candidate;
-      }
-    }
-  } catch {
-    return null;
-  }
+/** Directory reads one session-file search keeps in flight. */
+const PI_SESSION_SEARCH_CONCURRENCY = 8;
 
-  return null;
+/**
+ * The first `.jsonl` file whose name includes the session ID in a depth-first walk that visits entries in
+ * readdir order. Subdirectory reads start ahead of the walk, a bounded number at a time.
+ */
+async function findSessionFileInRoot(root: string, sessionId: string): Promise<string | null> {
+  let freeSlots = PI_SESSION_SEARCH_CONCURRENCY;
+  const waiting: Array<() => void> = [];
+  let settled = false;
+  const readDirectory = async (directory: string): Promise<Dirent[] | null> => {
+    if (freeSlots > 0) freeSlots -= 1;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+    try {
+      // Reads queued behind the match are no longer needed.
+      return settled ? null : await fsp.readdir(directory, { withFileTypes: true });
+    } catch {
+      return null;
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else freeSlots += 1;
+    }
+  };
+  const search = async (directory: string): Promise<string | null> => {
+    const entries = await readDirectory(directory);
+    if (!entries) return null;
+    const results = entries.map((entry) => {
+      const candidate = path.join(directory, entry.name);
+      if (entry.isDirectory()) return search(candidate);
+      return entry.isFile() && entry.name.endsWith('.jsonl') && entry.name.includes(sessionId) ? candidate : null;
+    });
+    for (const result of results) {
+      const found = await result;
+      if (found) return found;
+    }
+    return null;
+  };
+  try {
+    return await search(root);
+  } finally {
+    settled = true;
+  }
 }
 
-function fileExists(filePath: string): boolean {
+async function fileExists(filePath: string): Promise<boolean> {
   try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    return (await fsp.stat(filePath)).isFile();
   } catch {
     return false;
   }

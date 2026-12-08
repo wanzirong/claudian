@@ -1,8 +1,10 @@
 import { CODEX_SPARK_MODEL, TEST_CODEX_MODEL } from '@test/helpers/codexModels';
 
+import { setLocale, t } from '@/i18n/i18n';
+import type { CodexDiscoveredModel } from '@/providers/codex/models';
 import { codexChatUIConfig } from '@/providers/codex/ui/CodexChatUIConfig';
 
-const DISCOVERED_MODELS = [
+const DISCOVERED_MODELS: CodexDiscoveredModel[] = [
   {
     model: 'gpt-5.4-mini',
     displayName: 'GPT-5.4 Mini',
@@ -31,7 +33,7 @@ const DISCOVERED_MODELS = [
   },
 ];
 
-function withDiscoveredModels(settings: Record<string, unknown> = {}): Record<string, unknown> {
+function withDiscoveredModels(settings: Record<string, unknown> = {}) {
   const providerConfigs = settings.providerConfigs as Record<string, Record<string, unknown>> | undefined;
   return {
     ...settings,
@@ -469,7 +471,7 @@ describe('CodexChatUIConfig', () => {
 
     it('prefers high over the app-server default when the model supports it', () => {
       const settings = withDiscoveredModels({ model: TEST_CODEX_MODEL });
-      const config = settings.providerConfigs as { codex: { discoveredModels: any[] } };
+      const config = settings.providerConfigs;
       config.codex.discoveredModels[1] = {
         ...config.codex.discoveredModels[1],
         supportedReasoningEfforts: [
@@ -563,23 +565,6 @@ describe('CodexChatUIConfig', () => {
     });
   });
 
-  describe('getCustomModelIds', () => {
-    it('does not expose environment models as custom options', () => {
-      const ids = codexChatUIConfig.getCustomModelIds({ OPENAI_MODEL: 'my-model' });
-      expect(ids.size).toBe(0);
-    });
-
-    it('should not include default models', () => {
-      const ids = codexChatUIConfig.getCustomModelIds({ OPENAI_MODEL: TEST_CODEX_MODEL });
-      expect(ids.size).toBe(0);
-    });
-
-    it('should return empty set when no OPENAI_MODEL', () => {
-      const ids = codexChatUIConfig.getCustomModelIds({});
-      expect(ids.size).toBe(0);
-    });
-  });
-
   describe('getServiceTierToggle', () => {
     it.each([
       'gpt-5.6-sol',
@@ -610,8 +595,9 @@ describe('CodexChatUIConfig', () => {
       };
 
       expect(codexChatUIConfig.getServiceTierToggle!(settings)).toMatchObject({
-        activeValue: 'priority',
-        activeLabel: 'Fast',
+        kind: 'fast-switch',
+        standard: { value: 'default', label: 'Standard' },
+        fast: { value: 'priority', label: 'Fast', level: 1, isFast: true },
       });
     });
 
@@ -620,7 +606,7 @@ describe('CodexChatUIConfig', () => {
         model: TEST_CODEX_MODEL,
         serviceTier: 'default',
       });
-      const config = settings.providerConfigs as { codex: { discoveredModels: any[] } };
+      const config = settings.providerConfigs;
       config.codex.discoveredModels[1] = {
         ...config.codex.discoveredModels[1],
         serviceTiers: [{ id: 'priority', name: 'Fast', description: '1.5x speed' }],
@@ -628,21 +614,22 @@ describe('CodexChatUIConfig', () => {
       };
 
       expect(codexChatUIConfig.getServiceTierToggle!(settings)).toEqual({
-        inactiveValue: 'default',
-        inactiveLabel: 'Standard',
-        activeValue: 'priority',
-        activeLabel: 'Fast',
-        description: '1.5x speed',
-        isActive: false,
+        kind: 'fast-switch',
+        standard: { value: 'default', label: 'Standard' },
+        fast: { value: 'priority', label: 'Fast', description: '1.5x speed', level: 1, isFast: true },
+        selection: {
+          kind: 'standard',
+          option: { value: 'default', label: 'Standard' },
+        },
       });
     });
 
     it('reports Fast active when the next query resolves to the Fast tier', () => {
       const settings = withDiscoveredModels({
         model: TEST_CODEX_MODEL,
-        serviceTier: 'fast',
+        serviceTier: 'priority',
       });
-      const config = settings.providerConfigs as { codex: { discoveredModels: any[] } };
+      const config = settings.providerConfigs;
       config.codex.discoveredModels[1] = {
         ...config.codex.discoveredModels[1],
         serviceTiers: [{ id: 'priority', name: 'Fast', description: '1.5x speed' }],
@@ -650,33 +637,101 @@ describe('CodexChatUIConfig', () => {
       };
 
       expect(codexChatUIConfig.getServiceTierToggle!(settings)).toMatchObject({
-        activeValue: 'priority',
-        isActive: true,
+        kind: 'fast-switch',
+        selection: {
+          kind: 'accelerated',
+          option: { value: 'priority', label: 'Fast', level: 1, isFast: true },
+        },
       });
     });
 
-    it('hides Fast mode for models without a Fast service tier', () => {
+    it('offers every advertised tier and keeps a selected tier beyond Fast', () => {
+      const settings = withDiscoveredModels({
+        model: TEST_CODEX_MODEL,
+        serviceTier: 'ultrafast',
+      });
+      const config = settings.providerConfigs;
+      config.codex.discoveredModels[1] = {
+        ...config.codex.discoveredModels[1],
+        // Fast still leads the accelerated tiers when the catalog lists it later.
+        serviceTiers: [
+          { id: 'ultrafast', name: 'Ultrafast', description: 'Lowest latency' },
+          { id: 'priority', name: 'Fast', description: '2x speed' },
+        ],
+        defaultServiceTier: null,
+      };
+
+      expect(codexChatUIConfig.getServiceTierToggle!(settings)).toEqual({
+        kind: 'tiers',
+        standard: { value: 'default', label: 'Standard' },
+        accelerated: [
+          { value: 'priority', label: 'Fast', description: '2x speed', level: 1, isFast: true },
+          { value: 'ultrafast', label: 'Ultrafast', description: 'Lowest latency', level: 2 },
+        ],
+        selection: {
+          kind: 'accelerated',
+          option: { value: 'ultrafast', label: 'Ultrafast', description: 'Lowest latency', level: 2 },
+        },
+        fastValue: 'priority',
+      });
+    });
+
+    it('localizes the Standard choice while keeping native tier names', () => {
+      const englishStandard = t('chat.modelPicker.standard');
+      setLocale('ja');
+      try {
+        const localizedStandard = t('chat.modelPicker.standard');
+        expect(localizedStandard).not.toBe(englishStandard);
+        const settings = withDiscoveredModels({ model: TEST_CODEX_MODEL });
+        settings.providerConfigs.codex.discoveredModels[1] = {
+          ...settings.providerConfigs.codex.discoveredModels[1],
+          serviceTiers: [{ id: 'priority', name: 'Fast', description: '' }],
+        };
+
+        const policy = codexChatUIConfig.getServiceTierToggle!(settings);
+        expect(policy).toMatchObject({
+          kind: 'fast-switch',
+          standard: { label: localizedStandard },
+          fast: { label: 'Fast' },
+        });
+      } finally {
+        setLocale('en');
+      }
+    });
+
+    it('hides speed choices for models without service tiers', () => {
       expect(codexChatUIConfig.getServiceTierToggle!(withDiscoveredModels({
         model: 'gpt-5.4-mini',
       }))).toBeNull();
     });
 
-    it('ignores service tiers that are not Fast mode', () => {
+    it('offers a tier other than Fast without a /fast target', () => {
       const settings = withDiscoveredModels({ model: TEST_CODEX_MODEL });
-      const config = settings.providerConfigs as { codex: { discoveredModels: any[] } };
+      const config = settings.providerConfigs;
       config.codex.discoveredModels[1] = {
         ...config.codex.discoveredModels[1],
-        serviceTiers: [{ id: 'batch', name: 'Batch', description: 'Background work' }],
+        serviceTiers: [{ id: 'ultrafast', name: 'Ultrafast', description: '' }],
       };
 
-      expect(codexChatUIConfig.getServiceTierToggle!(settings)).toBeNull();
+      expect(codexChatUIConfig.getServiceTierToggle!(settings)).toEqual({
+        kind: 'tiers',
+        standard: { value: 'default', label: 'Standard' },
+        accelerated: [
+          { value: 'ultrafast', label: 'Ultrafast', level: 1 },
+        ],
+        selection: {
+          kind: 'standard',
+          option: { value: 'default', label: 'Standard' },
+        },
+        fastValue: null,
+      });
     });
   });
 });
 
 it('uses explicit provider IDs for chat options and recognizes all native catalog identities', () => {
   const settings = withDiscoveredModels({ providerConfigs: { codex: { enabled: true, visibleModels: ['gpt-5.5'] } } });
-  const config = (settings.providerConfigs as any).codex;
+  const config = settings.providerConfigs.codex;
   config.discoveredModels = [
     { ...DISCOVERED_MODELS[0], model: 'gpt-5.5' },
     { ...DISCOVERED_MODELS[0], model: 'native-endpoint-model' },

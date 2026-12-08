@@ -1,30 +1,14 @@
-import { createCatalogCommandDiscoveryStore } from '@/core/providers/commands/catalogCommandDiscovery';
 import { getHiddenCommandSet } from '@/core/providers/commands/hiddenCommands';
-import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
-import type { ProviderId } from '@/core/providers/types';
 import type { Conversation } from '@/core/types';
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
 import { toggleServiceTier } from '@/features/chat/composer/toggleServiceTier';
+import { getSessionProviderId } from '@/features/chat/sessions/sessionProvider';
+import { getSessionCapabilities, getSessionChatUIConfig, getSessionSettingsSnapshot, updateSessionProviderSettings } from '@/features/chat/sessions/sessionSettings';
 import { projectContextUsageDisplay } from '@/features/chat/state/usageInfo';
-import { getTabProviderId } from '@/features/chat/tabs/providerResolution';
-import { getTabCapabilities, getTabChatUIConfig, getTabSettingsSnapshot, updateTabProviderSettings } from '@/features/chat/tabs/tabProviderSettings';
 import type {
   AssembledTabRuntime,
-  ProviderCatalogInfo,
   ProviderCatalogResolver,
 } from '@/features/chat/tabs/types';
-
-function getRegistryProviderCatalogInfo(providerId: ProviderId): ProviderCatalogInfo {
-  const catalog = ProviderWorkspaceRegistry.getCommandCatalog(providerId);
-  if (!catalog) {
-    return null;
-  }
-
-  return {
-    config: catalog.getDropdownConfig(),
-    discovery: createCatalogCommandDiscoveryStore(catalog),
-  };
-}
 
 export function syncComposerDropdownForProvider(
   tab: AssembledTabRuntime,
@@ -37,9 +21,8 @@ export function syncComposerDropdownForProvider(
     return;
   }
 
-  const providerId = getTabProviderId(tab, plugin, conversation);
-  const catalogInfo = (getProviderCatalogConfig ?? tab.providerCatalogResolver)?.()
-    ?? (providerId ? getRegistryProviderCatalogInfo(providerId) : null);
+  const providerId = getSessionProviderId(tab, plugin, conversation);
+  const catalogInfo = (getProviderCatalogConfig ?? tab.providerCatalogResolver)?.() ?? null;
 
   dropdown.setProviderId(providerId);
 
@@ -65,7 +48,7 @@ export async function updateTabServiceTier(
   plugin: ChatFeatureHost,
   serviceTier: string,
 ): Promise<void> {
-  await updateTabProviderSettings(tab, plugin, (settings) => {
+  await updateSessionProviderSettings(tab.session.runtime, plugin, (settings) => {
     settings.serviceTier = serviceTier;
   });
   tab.ui.serviceTierToggle.updateDisplay();
@@ -76,8 +59,8 @@ export async function toggleTabServiceTier(
   plugin: ChatFeatureHost,
 ): Promise<boolean> {
   return await toggleServiceTier({
-    getUIConfig: () => getTabChatUIConfig(tab, plugin),
-    getSettings: () => getTabSettingsSnapshot(tab, plugin),
+    getUIConfig: () => getSessionChatUIConfig(tab, plugin),
+    getSettings: () => getSessionSettingsSnapshot(tab.session.runtime, plugin),
     onServiceTierChange: serviceTier => updateTabServiceTier(tab, plugin, serviceTier),
   });
 }
@@ -85,8 +68,6 @@ export async function toggleTabServiceTier(
 export function refreshTabProviderUI(tab: AssembledTabRuntime): void {
   tab.ui.modelSelector.updateDisplay();
   tab.ui.modelSelector.renderOptions();
-  tab.ui.modeSelector.updateDisplay();
-  tab.ui.modeSelector.renderOptions();
   tab.ui.effortSelector.updateDisplay();
   tab.ui.permissionToggle.updateDisplay();
   tab.ui.serviceTierToggle.updateDisplay();
@@ -96,28 +77,19 @@ export function applyProviderUIGating(
   tab: AssembledTabRuntime,
   plugin: ChatFeatureHost,
 ): void {
-  const capabilities = getTabCapabilities(tab, plugin);
-  const uiConfig = getTabChatUIConfig(tab, plugin);
+  const capabilities = getSessionCapabilities(tab, plugin);
+  const uiConfig = getSessionChatUIConfig(tab, plugin);
   const hasPermissionToggle = Boolean(uiConfig.getPermissionModeOptions?.()?.length);
 
   tab.ui.permissionToggle.setVisible(hasPermissionToggle);
 
   tab.ui.imageContextManager.setEnabled(capabilities.supportsImageAttachments);
-  refreshTabContextUsage(tab, plugin);
+  refreshTabContextUsage(tab);
 }
 
-/** Renders the tab's raw usage through the shared reported-window/custom-limit projection. */
-export function refreshTabContextUsage(
-  tab: AssembledTabRuntime,
-  plugin: ChatFeatureHost,
-): void {
-  const conversation = tab.conversationId ? plugin.getConversationSummary(tab.conversationId) : null;
-  const settings = getTabSettingsSnapshot(tab, plugin, conversation);
-  tab.ui.contextUsageMeter.update(projectContextUsageDisplay(tab.state.usage, {
-    providerId: getTabProviderId(tab, plugin, conversation),
-    model: settings.model,
-    customContextLimits: settings.customContextLimits,
-  }));
+/** Renders the tab's raw usage through the shared reported-window projection. */
+export function refreshTabContextUsage(tab: AssembledTabRuntime): void {
+  tab.ui.contextUsageMeter.update(projectContextUsageDisplay(tab.state.usage));
 }
 
 export function refreshTabWorkspaceServices(
@@ -134,14 +106,9 @@ export async function updateTabPermissionMode(
   plugin: ChatFeatureHost,
   mode: string,
 ): Promise<void> {
-  const uiConfig = getTabChatUIConfig(tab, plugin);
   try {
-    await updateTabProviderSettings(tab, plugin, (settings) => {
-      if (uiConfig.applyPermissionMode) {
-        uiConfig.applyPermissionMode(mode, settings);
-      } else {
-        settings.permissionMode = mode;
-      }
+    await updateSessionProviderSettings(tab.session.runtime, plugin, (settings) => {
+      settings.permissionMode = mode;
     });
   } finally {
     tab.ui.permissionToggle.updateDisplay();

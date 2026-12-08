@@ -1,25 +1,32 @@
-import { decodePiModelId, normalizePiThinkingLevel } from '../models';
-import type { PiProviderSettings } from '../settings';
+import { resolveExecutionTarget } from '@/core/process/execution-target/ExecutionTargetResolver';
+import type { ExecutionTarget } from '@/core/process/execution-target/types';
+import { SESSION_TOOLS } from '@/core/tools/toolNames';
+
+import type { PiProviderSettings } from '../config';
+import { isPiSessionPathReference } from '../history/PiHistoryPathResolver';
 import type { PiProviderState } from '../types';
+import { piTargetPath } from './piTargetPaths';
 
 export interface BuildPiLaunchSpecParams {
+  executionTarget?: ExecutionTarget;
   command: string;
   cwd: string;
   env?: NodeJS.ProcessEnv;
   envText?: string;
-  model?: string | null;
   noSession?: boolean;
   noTools?: boolean;
   readOnlyTools?: boolean;
-  tools?: readonly string[];
   providerState?: PiProviderState | null;
   settings: PiProviderSettings;
   systemPrompt?: string;
-  thinkingLevel?: string | null;
+  enableSessionTools?: boolean;
   enableTreeBridge?: boolean;
 }
 
 export interface PiLaunchSpec {
+  executionTarget?: ExecutionTarget;
+  envText?: string;
+  enableSessionTools?: boolean;
   enableTreeBridge?: boolean;
   args: string[];
   command: string;
@@ -32,12 +39,14 @@ export interface PiLaunchSpec {
 const READONLY_TOOLS = 'read,grep,find,ls';
 
 export function buildPiLaunchSpec(params: BuildPiLaunchSpecParams): PiLaunchSpec {
+  const target = params.executionTarget ?? resolveExecutionTarget({ settings: params.settings, hostVaultPath: params.cwd });
   const args = ['--mode', 'rpc'];
   let sessionFlagIndex: number | null = null;
-  const sessionTarget = params.providerState?.sessionFile
+  const storedTarget = params.providerState?.sessionFile
     ?? params.providerState?.sessionId
     ?? null;
-  const systemPrompt = params.systemPrompt?.trim();
+  const sessionTarget = isPiSessionPathReference(storedTarget) ? piTargetPath(storedTarget, target) : storedTarget;
+  const systemPrompt = params.systemPrompt;
   if (systemPrompt) {
     args.push('--system-prompt', systemPrompt);
   }
@@ -51,29 +60,22 @@ export function buildPiLaunchSpec(params: BuildPiLaunchSpecParams): PiLaunchSpec
 
   if (params.noTools) {
     args.push('--no-tools');
-  } else if (params.tools) {
-    args.push('--tools', params.tools.join(','));
   } else if (params.readOnlyTools) {
-    args.push('--tools', READONLY_TOOLS);
-  }
-
-  const decodedModel = typeof params.model === 'string' ? decodePiModelId(params.model) : null;
-  if (decodedModel) {
-    args.push('--provider', decodedModel.provider, '--model', decodedModel.modelId);
-  }
-
-  const thinkingLevel = normalizePiThinkingLevel(params.thinkingLevel);
-  if (thinkingLevel && thinkingLevel !== 'off') {
-    args.push('--thinking', thinkingLevel);
+    args.push('--tools', [READONLY_TOOLS, ...(params.enableSessionTools ? SESSION_TOOLS : [])].join(','));
   }
 
   return {
+    executionTarget: target,
+    envText: params.envText ?? params.settings.environmentVariables,
+    ...(params.enableSessionTools ? { enableSessionTools: true } : {}),
     ...(params.enableTreeBridge ? { enableTreeBridge: true } : {}),
     args,
     command: params.command,
     cwd: params.cwd,
     env: params.env ?? process.env,
     processKey: JSON.stringify({
+      target,
+      enableSessionTools: params.enableSessionTools === true,
       args: withoutSessionTarget(args, sessionFlagIndex),
       command: params.command,
       cwd: params.cwd,

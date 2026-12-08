@@ -1,3 +1,4 @@
+import { setLocale, t } from '@/i18n/i18n';
 import { claudeChatUIConfig } from '@/providers/claude/ui/ClaudeChatUIConfig';
 
 describe('claudeChatUIConfig', () => {
@@ -138,4 +139,23 @@ describe('claudeChatUIConfig', () => {
       expect(claudeChatUIConfig.getDefaultReasoningValue('opus', settings)).toBe('xhigh');
     });
   });
+});
+
+
+it('resolves permission descriptions at request time without changing mode names or values', () => {
+  const english = claudeChatUIConfig.getPermissionModeOptions!() ?? [];
+  setLocale('zh-CN');
+  try {
+    const expectedAutoDesc = t('chat.permissionMode.claude.autoDesc');
+    expect(expectedAutoDesc).not.toBe(english[0].description);
+
+    const translated = claudeChatUIConfig.getPermissionModeOptions!() ?? [];
+    expect(translated.map(option => option.label)).toEqual(english.map(option => option.label));
+    expect(translated.map(option => option.value)).toEqual(english.map(option => option.value));
+    expect(translated[0].description).toBe(expectedAutoDesc);
+    expect(translated[3].bypassesApprovals).toBe(true);
+  } finally {
+    setLocale('en');
+  }
+  expect(claudeChatUIConfig.getPermissionModeOptions!()).toEqual(english);
 });

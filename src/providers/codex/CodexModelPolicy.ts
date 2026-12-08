@@ -2,11 +2,14 @@ import {
   DEFAULT_REASONING_VALUE,
   formatReasoningValueLabel,
 } from '../../core/providers/reasoning';
+import { createServiceTierPolicy } from '../../core/providers/serviceTier';
 import type {
   ProviderModelPolicy,
   ProviderServiceTierPolicy,
   ProviderUIOption,
 } from '../../core/providers/types';
+import { t } from '../../i18n/i18n';
+import { getVisibleCodexModelIds } from './config';
 import { getCodexModelOptions } from './modelOptions';
 import {
   CODEX_DEFAULT_SERVICE_TIER,
@@ -16,25 +19,23 @@ import {
   getCodexFastServiceTier,
   getCodexReasoningEffortOptions,
   isCodexModelAvailable,
-  resolveCodexModelServiceTier
+  resolveCodexModelServiceTierState,
 } from './models';
 import {
   encodeCodexModelSelectionId, isCodexModelSelectionId,
   looksLikeCodexModel,
   toCodexRuntimeModelId
 } from './modelSelection';
+import { CODEX_PERMISSION_MODE_POLICY } from './permissionModes';
 import {
   applyCodexModelDefaults,
   getCodexProviderSettings,
-  getVisibleCodexModelIds,
 } from './settings';
 
 const EFFORT_LEVELS: ProviderUIOption[] = [
   ...CODEX_FALLBACK_REASONING_EFFORT_VALUES,
 ].map(value => ({ value, label: formatReasoningValueLabel(value) }));
 
-
-const DEFAULT_SERVICE_TIER_LABEL = 'Standard';
 
 
 function getVisibleDiscoveredModels(settings: Record<string, unknown>) {
@@ -50,11 +51,9 @@ function getVisibleDiscoveredModels(settings: Record<string, unknown>) {
 }
 
 export const codexModelPolicy: ProviderModelPolicy = {
-  permissionModes: {
-    values: ['normal', 'auto-review', 'yolo'], fallbackValue: 'normal', defaultValue: 'auto-review',
-  },
+  permissionModes: CODEX_PERMISSION_MODE_POLICY,
   getModelOptions(settings: Record<string, unknown>): ProviderUIOption[] {
-    return getCodexModelOptions(settings);
+    return getCodexModelOptions(getCodexProviderSettings(settings));
   },
 
   getDefaultModel(settings: Record<string, unknown>): string | null {
@@ -63,7 +62,7 @@ export const codexModelPolicy: ProviderModelPolicy = {
       codexSettings.visibleModels,
       codexSettings.discoveredModels,
     ).find(modelId => getVisibleDiscoveredModels(settings).some(model => model.model === modelId));
-    return firstVisibleModel ? encodeCodexModelSelectionId(firstVisibleModel) : getCodexModelOptions(settings)[0]?.value ?? null;
+    return firstVisibleModel ? encodeCodexModelSelectionId(firstVisibleModel) : getCodexModelOptions(getCodexProviderSettings(settings))[0]?.value ?? null;
   },
 
   ownsModel(model: string, settings: Record<string, unknown>): boolean {
@@ -125,7 +124,7 @@ export const codexModelPolicy: ProviderModelPolicy = {
 
   normalizeModelVariant(model: string, settings: Record<string, unknown>): string {
     const runtimeModel = toCodexRuntimeModelId(model);
-    const option = getCodexModelOptions(settings).find((candidate) =>
+    const option = getCodexModelOptions(getCodexProviderSettings(settings)).find((candidate) =>
       candidate.value === model || toCodexRuntimeModelId(candidate.value) === runtimeModel
     );
     if (option) {
@@ -136,9 +135,6 @@ export const codexModelPolicy: ProviderModelPolicy = {
       ? encodeCodexModelSelectionId(runtimeModel) : model;
   },
 
-  getCustomModelIds(): Set<string> {
-    return new Set();
-  },
 
   getServiceTierPolicy(settings): ProviderServiceTierPolicy | null {
     const model = findCodexModel(
@@ -149,18 +145,20 @@ export const codexModelPolicy: ProviderModelPolicy = {
       return null;
     }
 
-    const tier = getCodexFastServiceTier(model);
-    if (!tier) {
-      return null;
-    }
-
-    return {
-      inactiveValue: CODEX_DEFAULT_SERVICE_TIER,
-      inactiveLabel: DEFAULT_SERVICE_TIER_LABEL,
-      activeValue: tier.id,
-      activeLabel: tier.name,
-      isActive: resolveCodexModelServiceTier(model, settings.serviceTier) === tier.id,
-      description: tier.description || undefined,
-    };
+    const fastTier = getCodexFastServiceTier(model);
+    // Fast leads the accelerated tiers, whatever the catalog order, so it takes acceleration level 1.
+    const tiers = model.serviceTiers.filter(tier => tier.id !== CODEX_DEFAULT_SERVICE_TIER && tier !== fastTier);
+    const orderedTiers = fastTier ? [fastTier, ...tiers] : tiers;
+    const resolved = resolveCodexModelServiceTierState(model, settings.serviceTier);
+    return createServiceTierPolicy({
+      standard: { value: CODEX_DEFAULT_SERVICE_TIER, label: t('chat.modelPicker.standard') },
+      accelerated: orderedTiers.map(tier => ({
+        value: tier.id,
+        label: tier.name,
+        ...(tier.description ? { description: tier.description } : {}),
+        ...(tier === fastTier ? { isFast: true } : {}),
+      })),
+      selectedValue: resolved.kind === 'tier' ? resolved.tier.id : null,
+    });
   }
 };

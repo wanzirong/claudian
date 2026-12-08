@@ -1,16 +1,19 @@
 import js from '@eslint/js';
 import tseslint from '@typescript-eslint/eslint-plugin';
 import tsparser from '@typescript-eslint/parser';
-import jestPlugin from 'eslint-plugin-jest';
+import vitestPlugin from '@vitest/eslint-plugin';
 import obsidianmd from 'eslint-plugin-obsidianmd';
 import { DEFAULT_ACRONYMS } from 'eslint-plugin-obsidianmd/dist/lib/rules/ui/acronyms.js';
 import { DEFAULT_BRANDS } from 'eslint-plugin-obsidianmd/dist/lib/rules/ui/brands.js';
 import simpleImportSort from 'eslint-plugin-simple-import-sort';
 import { defineConfig } from 'eslint/config';
-import { dirname } from 'node:path';
+import { isBuiltin } from 'node:module';
+import { dirname, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const jestRecommended = jestPlugin.configs['flat/recommended'];
+import packageJson from './package.json' with { type: 'json' };
+
+const vitestRecommended = vitestPlugin.configs.recommended;
 const tsconfigRootDir = dirname(fileURLToPath(import.meta.url));
 const obsidianRuleSeverity = 'error';
 
@@ -83,7 +86,144 @@ export const fileNamingRule = {
   },
 };
 
-const localPlugin = { rules: { 'file-naming': fileNamingRule } };
+// Chat modules form one strict order, lowest first: a module may import only itself and modules
+// listed before it, so folder imports cannot form cycles. Layers only group the order for readers.
+// Hub contracts are importable from every module and may only type-import chat modules, so they
+// never create a runtime dependency.
+const CHAT_LAYERS = [
+  ['utilities', ['utils']],
+  ['renderers', ['rendering', 'interactions', 'navigation']],
+  ['presentation', ['state', 'composer', 'linked-content', 'zen', 'background-tasks']],
+  ['session', ['execution', 'turns', 'conversation', 'side-chat', 'input', 'sessions', 'session-messaging']],
+  ['shell', ['projects', 'tabs', 'session-manager', 'workspace', 'view', 'ClaudianView']],
+];
+const CHAT_HUBS = new Set(['ChatFeatureHost', 'ChatSettings']);
+const CHAT_ROOT = 'src/features/chat/';
+const chatOrderOf = new Map(CHAT_LAYERS
+  .flatMap(([layer, modules]) => modules.map(module => ({ module, layer })))
+  .map(({ module, layer }, rank) => [module, { layer, rank }]));
+
+// The first path segment below chat/, without extension: a folder or a root file.
+const chatModuleOf = relativePath => relativePath.split('/')[0].replace(/\.ts$/, '');
+
+// Resolves `@/` and relative specifiers from the repository root, so `..` segments in either form
+// are applied before the target folder is read. Null for imports outside chat/.
+function chatImportTarget(sourceRelative, specifier) {
+  let resolved;
+  if (specifier.startsWith('@/')) resolved = posix.normalize(`src/${specifier.slice(2)}`);
+  else if (specifier.startsWith('.')) resolved = posix.join(CHAT_ROOT, posix.dirname(sourceRelative), specifier);
+  else return null;
+  return resolved.startsWith(CHAT_ROOT) ? chatModuleOf(resolved.slice(CHAT_ROOT.length)) : null;
+}
+
+const isTypeOnlyImport = node => node.importKind === 'type' || node.exportKind === 'type'
+  || (node.specifiers?.length > 0 && node.specifiers.every(s => s.importKind === 'type' || s.exportKind === 'type'));
+
+// Exported so scripts/check-eslint-config.test.mjs can exercise it directly.
+export const chatLayersRule = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: {
+      upward:
+        "Chat '{{from}}' ({{fromLayer}} layer) must not import '{{to}}' ({{toLayer}} layer), which comes later in CHAT_LAYERS in eslint.config.mjs. Move the shared contract down or receive it through a port.",
+      unassigned:
+        "Chat module '{{module}}' has no layer. Add it to CHAT_LAYERS in eslint.config.mjs.",
+      hubValueImport:
+        "Chat hub contract '{{from}}' may only type-import chat modules.",
+    },
+  },
+  create(context) {
+    const filename = (context.physicalFilename ?? context.filename).replaceAll('\\', '/');
+    const rootIndex = filename.lastIndexOf(`/${CHAT_ROOT}`);
+    if (rootIndex < 0) return {};
+    const sourceRelative = filename.slice(rootIndex + CHAT_ROOT.length + 1);
+    const from = chatModuleOf(sourceRelative);
+    const fromHub = CHAT_HUBS.has(from);
+    const fromLayer = chatOrderOf.get(from);
+
+    function check(node) {
+      const specifier = node.source?.value;
+      if (typeof specifier !== 'string') return;
+      const to = chatImportTarget(sourceRelative, specifier);
+      if (to === null || to === from) return;
+      // Checked before the hub-target exemption, so hubs cannot value-import each other either.
+      if (fromHub) {
+        if (!isTypeOnlyImport(node)) context.report({ node, messageId: 'hubValueImport', data: { from } });
+        return;
+      }
+      if (CHAT_HUBS.has(to)) return;
+      const toLayer = chatOrderOf.get(to);
+      if (!toLayer) {
+        context.report({ node, messageId: 'unassigned', data: { module: to } });
+      } else if (fromLayer && toLayer.rank > fromLayer.rank) {
+        context.report({ node, messageId: 'upward', data: {
+          from, fromLayer: fromLayer.layer, to, toLayer: toLayer.layer,
+        } });
+      }
+    }
+
+    return {
+      Program(node) {
+        if (!fromHub && !fromLayer) context.report({ node, messageId: 'unassigned', data: { module: from } });
+      },
+      ImportDeclaration: check,
+      ExportNamedDeclaration: check,
+      ExportAllDeclaration: check,
+      ImportExpression: check,
+    };
+  },
+};
+
+const declaredTestPackages = new Set([
+  ...Object.keys(packageJson.dependencies ?? {}),
+  ...Object.keys(packageJson.devDependencies ?? {}),
+]);
+
+// Vitest factory imports are invisible to ordinary static-import rules. Check
+// declarations rather than resolution: a hoisted transitive package is not ours.
+const declaredTestDependenciesRule = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: { undeclared: "Test dependency '{{name}}' must be declared in package.json." },
+  },
+  create(context) {
+    function check(source) {
+      const specifier = source?.value;
+      if (typeof specifier !== 'string' || isBuiltin(specifier)
+        || /^(\.{1,2}\/|\/|@\/|@test\/)/.test(specifier)) return;
+      const name = specifier.startsWith('@')
+        ? specifier.split('/').slice(0, 2).join('/')
+        : specifier.split('/')[0];
+      if (!declaredTestPackages.has(name)) {
+        context.report({ node: source, messageId: 'undeclared', data: { name } });
+      }
+    }
+    return {
+      ImportDeclaration: node => check(node.source),
+      ExportNamedDeclaration: node => check(node.source),
+      ExportAllDeclaration: node => check(node.source),
+      ImportExpression: node => check(node.source),
+      CallExpression(node) {
+        const callee = node.callee;
+        if (callee.type === 'Identifier' && callee.name === 'require') {
+          check(node.arguments[0]);
+        } else if (callee.type === 'MemberExpression' && !callee.computed
+          && ['vi', 'vitest'].includes(callee.object.name)
+          && ['importActual', 'importMock', 'mock', 'doMock'].includes(callee.property.name)) {
+          check(node.arguments[0]);
+        }
+      },
+    };
+  },
+};
+
+const localPlugin = { rules: {
+  'file-naming': fileNamingRule,
+  'declared-test-dependencies': declaredTestDependenciesRule,
+  'chat-layers': chatLayersRule,
+} };
 
 // Hard-coded ISO timestamps for expiries or injected clocks make tests depend on the date they run.
 const ISO_TIMESTAMP = "/^\\d{4}-\\d{2}-\\d{2}T/";
@@ -93,6 +233,17 @@ const hardCodedTestTimeSelectors = [
   `Property[key.name=${TIME_KEY}] NewExpression[callee.name='Date'] > Literal[value=${ISO_TIMESTAMP}]`,
   `AssignmentExpression[left.property.name=${TIME_KEY}] NewExpression[callee.name='Date'] > Literal[value=${ISO_TIMESTAMP}]`,
 ];
+
+// W2 removed duplicate host/identity implementations that hid real regressions.
+// Current exception allowlist: none. A necessary fault-only override needs a
+// narrow eslint-disable-next-line with the concrete fault explained beside it.
+const sharedBoundaryMockRestrictions = ['obsidian', '@/core/device/InstallationKey'].flatMap(source => [
+  'arguments.0.value',
+  'arguments.0.source.value',
+].map(argument => ({
+  selector: `CallExpression[callee.object.name=/^(vi|vitest)$/][callee.property.name=/^(mock|doMock)$/][${argument}='${source}']`,
+  message: 'Use the shared Obsidian fake or seeded InstallationKey; extend that owner for missing behavior. Keep test-specific faults at the public boundary.',
+})));
 
 // Keep the existing source policy stricter than the preset's advisory severities.
 const strictObsidianRules = {
@@ -174,6 +325,29 @@ export default defineConfig([
   },
   ...tseslint.configs['flat/recommended'],
   {
+    // Checked-in native peers run as standalone Node CommonJS processes.
+    files: ['tests/helpers/providers/**/*.cjs'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: {
+        AbortController: 'readonly',
+        AbortSignal: 'readonly',
+        Buffer: 'readonly',
+        URL: 'readonly',
+        __dirname: 'readonly',
+        __filename: 'readonly',
+        clearTimeout: 'readonly',
+        console: 'readonly',
+        module: 'readonly',
+        process: 'readonly',
+        require: 'readonly',
+        setImmediate: 'readonly',
+        setTimeout: 'readonly',
+      },
+    },
+    rules: { '@typescript-eslint/no-require-imports': 'off' },
+  },
+  {
     files: ['src/**/*.ts', 'package.json'],
     extends: obsidianmd.configs.recommended,
   },
@@ -219,6 +393,7 @@ export default defineConfig([
     rules: {
       ...strictObsidianRules,
       ...strictTypeAwareRules,
+      'local/chat-layers': 'error',
       // Preserve project constraints that the official preset relaxes.
       '@typescript-eslint/no-unused-expressions': ['error', { allowShortCircuit: false, allowTernary: false }],
       'prefer-const': 'error',
@@ -246,12 +421,17 @@ export default defineConfig([
   },
   {
     files: ['tests/**/*.ts'],
-    ...jestRecommended,
+    ...vitestRecommended,
     rules: {
-      ...jestRecommended.rules,
-      '@typescript-eslint/no-explicit-any': 'off',
+      ...vitestRecommended.rules,
+      'local/declared-test-dependencies': 'error',
+      'vitest/no-alias-methods': 'error',
+      'vitest/no-done-callback': 'error',
+      'vitest/no-test-prefixes': 'error',
+      '@typescript-eslint/consistent-type-imports': ['error', { prefer: 'type-imports', fixStyle: 'separate-type-imports', disallowTypeAnnotations: false }],
       'no-restricted-syntax': [
         'error',
+        ...sharedBoundaryMockRestrictions,
         ...hardCodedTestTimeSelectors.map(selector => ({
           selector,
           message: 'Express expiries and clocks with testTime/testDate/testClock from @test/helpers/testClock.',
@@ -260,10 +440,25 @@ export default defineConfig([
     },
   },
   {
+    files: ['tests/**/*.test.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...sharedBoundaryMockRestrictions,
+        ...hardCodedTestTimeSelectors.map(selector => ({
+          selector,
+          message: 'Express expiries and clocks with testTime/testDate/testClock from @test/helpers/testClock.',
+        })),
+        { selector: 'ExportNamedDeclaration, ExportDefaultDeclaration, ExportAllDeclaration', message: 'Keep reusable exports in test helpers rather than test suites.' },
+      ],
+    },
+  },
+  {
     files: ['tests/helpers/testClock.ts'],
     rules: {
       'no-restricted-syntax': [
         'error',
+        ...sharedBoundaryMockRestrictions,
         ...[
           'Literal[value=/\\d{4}-\\d{2}-\\d{2}T/]',
           'TemplateElement[value.raw=/\\d{4}-\\d{2}-\\d{2}T/]',

@@ -7,7 +7,7 @@ export interface ClaudeAsyncSubagentCompletionEvent {
   providerSessionId: string;
   taskId: string;
   toolUseId?: string;
-  status: 'completed' | 'error';
+  status: 'completed' | 'error' | 'cancelled';
   result?: string;
 }
 
@@ -51,7 +51,8 @@ export type ClaudeOutputChunk =
       | 'tool_use'
       | 'subagent_tool_use'
       | 'usage'
-      | 'context_compacted';
+      | 'context_compacted'
+      | 'stop_hook';
   }>
   | ClaudeToolResultChunk;
 

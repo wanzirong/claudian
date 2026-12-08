@@ -32,7 +32,11 @@ export function normalizeImageMediaType(value: unknown): ImageMediaType | null {
     return null;
   }
 
-  return IMAGE_MEDIA_TYPES[value.trim().toLowerCase()] ?? null;
+  const key = value.trim().toLowerCase();
+  if (!Object.hasOwn(IMAGE_MEDIA_TYPES, key)) {
+    return null;
+  }
+  return IMAGE_MEDIA_TYPES[key] ?? null;
 }
 
 export function parseImageDataUri(value: unknown): ParsedImageDataUri | null {
@@ -73,7 +77,8 @@ export function buildImageAttachmentFromBase64(
   };
 }
 
-function estimateBase64ByteLength(value: string): number {
+/** Decoded size of base64 data, without decoding it; whitespace such as line wrapping is ignored as decoding does. */
+export function estimateBase64ByteLength(value: string): number {
   const data = value.replace(/\s/g, '');
   const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
   return Math.max(0, Math.floor((data.length * 3) / 4) - padding);

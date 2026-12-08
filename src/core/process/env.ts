@@ -7,22 +7,111 @@ const isWindows = process.platform === 'win32';
 const PATH_SEPARATOR = isWindows ? ';' : ':';
 const NODE_EXECUTABLE = isWindows ? 'node.exe' : 'node';
 
+let loginShellPathEntries: readonly string[] = [];
+
+/** Written only by `resolveLoginShellPath`, which owns reading the login shell. */
+export function setLoginShellPathEntries(entries: readonly string[]): void {
+  loginShellPathEntries = entries;
+}
+
+export function getNpmConfigPrefix(): string | undefined {
+  // npm's script-provided lowercase value takes precedence over inherited variants.
+  if (process.env.npm_config_prefix !== undefined) return process.env.npm_config_prefix || undefined;
+  const key = Object.keys(process.env).find(name => name.toLowerCase() === 'npm_config_prefix');
+  return key ? process.env[key] || undefined : undefined;
+}
+
 function getHomeDir(): string {
   return process.env.HOME || process.env.USERPROFILE || '';
+}
+
+function getUnixXdgDataHome(): string | undefined {
+  const configured = process.env.XDG_DATA_HOME;
+  return configured && path.isAbsolute(configured) ? configured : undefined;
 }
 
 function getMiseShimsDir(home: string): string | null {
   if (process.env.MISE_SHIMS_DIR) return process.env.MISE_SHIMS_DIR;
   if (process.env.MISE_DATA_DIR) return path.join(process.env.MISE_DATA_DIR, 'shims');
-  if (process.env.XDG_DATA_HOME) return path.join(process.env.XDG_DATA_HOME, 'mise', 'shims');
-
   if (isWindows) {
+    if (process.env.XDG_DATA_HOME) return path.join(process.env.XDG_DATA_HOME, 'mise', 'shims');
     const localAppData = process.env.LOCALAPPDATA
       || (home ? path.join(home, 'AppData', 'Local') : null);
     return localAppData ? path.join(localAppData, 'mise', 'shims') : null;
   }
 
-  return home ? path.join(home, '.local', 'share', 'mise', 'shims') : null;
+  const dataHome = getUnixXdgDataHome();
+  return dataHome ? path.join(dataHome, 'mise', 'shims')
+    : home ? path.join(home, '.local', 'share', 'mise', 'shims') : null;
+}
+
+/** fnm's default Node.js alias, reachable without the shell or PowerShell profile hook. */
+function getFnmDefaultBinPaths(home: string): string[] {
+  const fnmDir = process.env.FNM_DIR;
+  const dataHome = isWindows ? undefined : getUnixXdgDataHome();
+  const roots = isWindows
+    ? [
+      fnmDir,
+      process.env.APPDATA && path.join(process.env.APPDATA, 'fnm'),
+      process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'fnm'),
+    ]
+    : [
+      fnmDir,
+      dataHome && path.join(dataHome, 'fnm'),
+      home && path.join(home, '.local', 'share', 'fnm'),
+      home && process.platform === 'darwin' && path.join(home, 'Library', 'Application Support', 'fnm'),
+      home && path.join(home, '.fnm'),
+    ];
+  // Windows installations keep node.exe at the version root rather than in bin.
+  const aliasSegments = isWindows ? ['aliases', 'default'] : ['aliases', 'default', 'bin'];
+  return roots
+    .filter((root): root is string => typeof root === 'string' && root.length > 0)
+    .map(root => path.join(root, ...aliasSegments));
+}
+
+function joinIfRoot(root: string | undefined, ...segments: string[]): string | null {
+  return root ? path.join(root, ...segments) : null;
+}
+
+function getProtoBinPaths(home: string): Array<string | null> {
+  const root = process.env.PROTO_HOME ?? joinIfRoot(home, '.proto') ?? undefined;
+  return [joinIfRoot(root, 'shims'), joinIfRoot(root, 'bin')];
+}
+
+/** Node.js and CLI managers whose bins are normally added by a shell profile or installer. */
+function getManagerBinPaths(home: string): string[] {
+  const env = process.env;
+  const paths = isWindows
+    ? [
+      env.PNPM_HOME ?? joinIfRoot(env.LOCALAPPDATA, 'pnpm'),
+      ...getProtoBinPaths(home),
+      joinIfRoot(env.NVS_HOME, 'default') ?? joinIfRoot(env.LOCALAPPDATA, 'nvs', 'default'),
+      joinIfRoot(env.LOCALAPPDATA, 'Yarn', 'bin'),
+      joinIfRoot(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'),
+    ]
+    : getUnixManagerBinPaths(home);
+  return paths.filter((entry): entry is string => !!entry);
+}
+
+function getUnixManagerBinPaths(home: string): Array<string | null> {
+  const env = process.env;
+  const dataHome = getUnixXdgDataHome() ?? joinIfRoot(home, '.local', 'share') ?? undefined;
+  return [
+    // Node.js installed by Pi's managed installer.
+    joinIfRoot(dataHome, 'pi-node', 'current', 'bin'),
+    joinIfRoot(env.NODENV_ROOT, 'shims') ?? joinIfRoot(home, '.nodenv', 'shims'),
+    ...getProtoBinPaths(home),
+    env.PNPM_HOME ?? null,
+    process.platform === 'darwin' ? joinIfRoot(home, 'Library', 'pnpm') : null,
+    joinIfRoot(dataHome, 'pnpm'),
+    joinIfRoot(env.N_PREFIX, 'bin'),
+    joinIfRoot(env.NVS_HOME, 'default', 'bin') ?? joinIfRoot(home, '.nvs', 'default', 'bin'),
+    joinIfRoot(home, '.nix-profile', 'bin'),
+    '/nix/var/nix/profiles/default/bin',
+    '/run/current-system/sw/bin',
+    '/opt/local/bin',  // MacPorts
+    '/home/linuxbrew/.linuxbrew/bin',
+  ];
 }
 
 // Windows ships Obsidian.com beside the app. Unix uses registered CLI locations;
@@ -35,10 +124,13 @@ function getAppProvidedCLIPaths(): string[] {
   return [];
 }
 
-/** GUI apps like Obsidian have minimal PATH, so we add common binary locations. */
+/**
+ * GUI apps like Obsidian have minimal PATH. The resolved login-shell PATH comes first;
+ * common binary locations cover shells that could not be read.
+ */
 function getExtraBinaryPaths(): string[] {
   const home = getHomeDir();
-  const paths: string[] = [];
+  const paths: string[] = [...loginShellPathEntries];
 
   if (isWindows) {
     const localAppData = process.env.LOCALAPPDATA;
@@ -82,19 +174,7 @@ function getExtraBinaryPaths(): string[] {
       paths.push(path.join(home, '.volta', 'bin'));
     }
 
-    // fnm (Fast Node Manager): %FNM_MULTISHELL_PATH% is the active Node.js bin
-    const fnmMultishell = process.env.FNM_MULTISHELL_PATH;
-    if (fnmMultishell) {
-      paths.push(fnmMultishell);
-    }
-
-    // fnm (Fast Node Manager): %FNM_DIR% or %LOCALAPPDATA%\fnm
-    const fnmDir = process.env.FNM_DIR;
-    if (fnmDir) {
-      paths.push(fnmDir);
-    } else if (localAppData) {
-      paths.push(path.join(localAppData, 'fnm'));
-    }
+    paths.push(...getFnmDefaultBinPaths(home));
 
     // Chocolatey: %ChocolateyInstall%\bin or C:\ProgramData\chocolatey\bin
     const chocolateyInstall = process.env.ChocolateyInstall;
@@ -146,15 +226,7 @@ function getExtraBinaryPaths(): string[] {
       paths.push(path.join(asdfRoot, 'bin'));
     }
 
-    const fnmMultishell = process.env.FNM_MULTISHELL_PATH;
-    if (fnmMultishell) {
-      paths.push(fnmMultishell);
-    }
-
-    const fnmDir = process.env.FNM_DIR;
-    if (fnmDir) {
-      paths.push(fnmDir);
-    }
+    paths.push(...getFnmDefaultBinPaths(home));
 
     if (home) {
       paths.push(path.join(home, 'bin'));
@@ -166,7 +238,6 @@ function getExtraBinaryPaths(): string[] {
       paths.push(path.join(home, '.volta', 'bin'));
       paths.push(path.join(home, '.asdf', 'shims'));
       paths.push(path.join(home, '.asdf', 'bin'));
-      paths.push(path.join(home, '.fnm'));
 
       // NVM: use NVM_BIN if set, otherwise resolve default version from filesystem
       const nvmBin = process.env.NVM_BIN;
@@ -181,7 +252,9 @@ function getExtraBinaryPaths(): string[] {
     }
   }
 
-  const npmPrefix = process.env.npm_config_prefix;
+  paths.push(...getManagerBinPaths(home));
+
+  const npmPrefix = getNpmConfigPrefix();
   if (npmPrefix) {
     paths.push(isWindows ? npmPrefix : path.join(npmPrefix, 'bin'));
   }
@@ -191,6 +264,22 @@ function getExtraBinaryPaths(): string[] {
   paths.push(...getAppProvidedCLIPaths());
 
   return paths;
+}
+
+/**
+ * Node candidate admission shared by discovery and the CLI-directory shortcut.
+ * POSIX launchability requires execute access; Windows keeps its own executable
+ * semantics. An unusable candidate skips only that candidate.
+ */
+function isRunnableNodeFile(nodePath: string): boolean {
+  try {
+    if (!fs.existsSync(nodePath)) return false;
+    if (!fs.statSync(nodePath).isFile()) return false;
+    if (!isWindows) fs.accessSync(nodePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function* findNodeDirectories(additionalPaths?: string, searchPaths = getExtraBinaryPaths()): Generator<string, undefined> {
@@ -203,23 +292,12 @@ function* findNodeDirectories(additionalPaths?: string, searchPaths = getExtraBi
 
   for (const dir of allPaths) {
     if (!dir) continue;
-    try {
-      const nodePath = path.join(dir, NODE_EXECUTABLE);
-      if (fs.existsSync(nodePath)) {
-        const stat = fs.statSync(nodePath);
-        if (stat.isFile() && !executables.has(nodePath)) {
-          executables.add(nodePath);
-          yield dir;
-        }
-      }
-    } catch {
-      // Inaccessible directory
+    const nodePath = path.join(dir, NODE_EXECUTABLE);
+    if (!executables.has(nodePath) && isRunnableNodeFile(nodePath)) {
+      executables.add(nodePath);
+      yield dir;
     }
   }
-}
-
-export function findNodeExecutables(additionalPaths?: string): string[] {
-  return [...findNodeDirectories(additionalPaths)].map(dir => path.join(dir, NODE_EXECUTABLE));
 }
 
 export function findNodeDirectory(additionalPaths?: string): string | null {
@@ -278,12 +356,9 @@ export function getEnhancedPath(additionalPaths?: string, cliPath?: string): str
     try {
       const cliDir = path.dirname(cliPath);
       const nodeInCliDir = path.join(cliDir, NODE_EXECUTABLE);
-      if (fs.existsSync(nodeInCliDir)) {
-        const stat = fs.statSync(nodeInCliDir);
-        if (stat.isFile()) {
-          segments.push(cliDir);
-          cliDirHasNode = true;
-        }
+      if (isRunnableNodeFile(nodeInCliDir)) {
+        segments.push(cliDir);
+        cliDirHasNode = true;
       }
     } catch {
       // Ignore errors checking CLI directory
@@ -314,12 +389,16 @@ export function getEnhancedPath(additionalPaths?: string, cliPath?: string): str
   return unique.join(PATH_SEPARATOR);
 }
 
+export function stripEnvironmentExportPrefix(line: string): string {
+  return line.replace(/^export[ \t]+/, '');
+}
+
 export function parseEnvironmentVariables(input: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const line of input.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const normalized = trimmed.startsWith('export ') ? trimmed.slice(7) : trimmed;
+    const normalized = stripEnvironmentExportPrefix(trimmed);
     const eqIndex = normalized.indexOf('=');
     if (eqIndex > 0) {
       const key = normalized.substring(0, eqIndex).trim();
@@ -329,7 +408,12 @@ export function parseEnvironmentVariables(input: string): Record<string, string>
         value = value.slice(1, -1);
       }
       if (key) {
-        result[key] = value;
+        Object.defineProperty(result, key, {
+          value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
   }

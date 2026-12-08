@@ -6,6 +6,7 @@ import type {
   ConversationBranchRequest,
   ConversationBranchResult,
   ConversationBranchState,
+  ProviderBackgroundTask,
   ProviderExecutionBackend,
   ProviderExecutionConfiguration,
   ProviderExecutionEvent,
@@ -19,6 +20,8 @@ import type {
   ProviderNativeResumeSeed,
   ProviderSessionEvent,
   ProviderSessionSnapshot,
+  ProviderSessionToolPort,
+  ProviderSystemInstructions,
   ProviderToolPolicy,
 } from '@/core/execution';
 import {
@@ -26,6 +29,7 @@ import {
   isRewindableExecutionSession,
   isSteerableExecutionSession,
 } from '@/core/execution';
+import { presentExecutionError } from '@/core/execution/presentExecutionError';
 import type {
   ChatMessage,
   ForkSource,
@@ -44,8 +48,16 @@ import {
   reduceRequestedTurnIdentity,
 } from '@/features/chat/execution/RequestedTurnIdentity';
 import { SessionEventStream } from '@/features/chat/execution/SessionEventStream';
+import { t } from '@/i18n/i18n';
 import { throwIfAborted } from '@/utils/abort';
 import { toError } from '@/utils/error';
+
+
+/** Session tools bound to one conversation; disposing releases the binding. */
+export interface SessionToolBinding {
+  readonly port: ProviderSessionToolPort;
+  dispose(): void;
+}
 
 export type ChatExecutionCoordinatorState =
   | 'absent'
@@ -101,12 +113,6 @@ export interface ChatExecutionPersistence {
   recordConversationActivity(conversationId: string, timestamp: number): Promise<void>;
 }
 
-export type MissingProviderSessionResolution =
-  | 'deleted'
-  | 'reset'
-  | 'preserved'
-  | 'not_found';
-
 export interface ChatExecutionEventContext {
   readonly conversationId: string;
   readonly bindingId: string;
@@ -120,8 +126,11 @@ export interface ChatExecutionCoordinatorDeps {
   readonly resolveBackend: (providerId: ProviderId) => ProviderExecutionBackend;
   readonly persistence: ChatExecutionPersistence;
   readonly interactionPort: ProviderInteractionPort;
-  readonly vaultWorkingDirectory: string;
+  readonly workingDirectory: string;
   readonly createId: () => string;
+  readonly bindSessionTools?: (conversationId: string) => SessionToolBinding;
+  /** Reads the stored binding, which may have advanced since this coordinator bound it. */
+  readonly loadConversationBinding?: (conversationId: string) => Promise<ChatExecutionConversationBinding | null>;
   readonly onRequestedEvent?: (
     event: ProviderExecutionEvent,
     context: ChatExecutionEventContext,
@@ -130,11 +139,13 @@ export interface ChatExecutionCoordinatorDeps {
     event: ProviderSessionEvent,
     context: ChatExecutionEventContext,
   ) => void | Promise<void>;
+  /** When a write starts, false means native history changed outside Claudian since the session last matched it. */
+  readonly onNativeHistoryWriteChanged?: (writing: boolean) => void | boolean | Promise<void | boolean>;
   readonly onBackgroundWorkChanged?: (isWorking: boolean) => void;
-  readonly resolveMissingProviderSession: (
-    conversationId: string,
-    missingProviderSessionId?: string,
-  ) => Promise<MissingProviderSessionResolution>;
+  /** A released binding delivers no more session events, so its unfinished background turns never complete. */
+  readonly onBindingReleased?: (bindingId: string) => void;
+  /** The bound session's live background tasks may differ: it reported a change, or a session with tasks was bound or released. */
+  readonly onBackgroundTasksChanged?: () => void;
   readonly onError?: (error: unknown) => void;
   /** Releases an idle provider session after this long; omitted keeps it until disposal. */
   readonly idleReleaseMs?: number;
@@ -148,14 +159,12 @@ export interface ChatExecutionResult {
     | 'completed'
     | 'cancelled'
     | 'error'
-    | 'missing-session'
     | 'invalidated';
   readonly accepted: boolean;
   readonly nativeUserMessageId?: string;
   readonly nativeAssistantMessageId?: string;
   readonly nativeCheckpointId?: string;
   readonly error?: Extract<ProviderExecutionEvent, { type: 'execution_error' }>;
-  readonly missingSessionResolution?: MissingProviderSessionResolution;
 }
 
 /**
@@ -175,7 +184,10 @@ interface SessionBinding {
   lastSnapshotRevision: number;
   pendingWorkCount: number;
   readonly events: SessionEventStream;
+  readonly sessionTools?: SessionToolBinding;
   model?: string;
+  /** Native history changed outside this process; it must be replaced before it handles another turn. */
+  nativeHistoryChanged?: boolean;
 }
 
 interface ActiveExecution {
@@ -185,6 +197,15 @@ interface ActiveExecution {
   readonly requestController: AbortController;
   terminationOverride: 'cancelled' | 'invalidated' | null;
 }
+
+/** The one foreground operation: a turn, holding its execution once handed off, or a branch change. */
+interface ForegroundTurn {
+  readonly kind: 'turn';
+  readonly controller: AbortController;
+  execution: ActiveExecution | null;
+}
+
+type ForegroundOperation = ForegroundTurn | { readonly kind: 'branch'; readonly controller: AbortController };
 
 interface PendingSteerAttempt {
   readonly conversationId: string;
@@ -203,7 +224,8 @@ export class ChatExecutionInteractionStaleError extends Error {
 export class ChatExecutionPreHandoffError extends Error {
   override readonly cause: unknown;
 
-  constructor(cause: unknown) {
+  /** Explanation safe to show the user; absent for internal failures. */
+  constructor(cause: unknown, readonly userMessage?: string) {
     super(cause instanceof Error ? cause.message : String(cause));
     this.name = 'ChatExecutionPreHandoffError';
     this.cause = cause;
@@ -215,18 +237,25 @@ export class ChatExecutionCoordinator {
   readonly #interactions: ExecutionInteractions;
   #conversation: ChatExecutionConversationBinding | null = null;
   #sessionBinding: SessionBinding | null = null;
-  #activeExecution: ActiveExecution | null = null;
-  #requestController: AbortController | null = null;
+  #foreground: ForegroundOperation | null = null;
   #branchRecoveryRequired = false;
   readonly #pendingSteerAttempts = new Map<string, PendingSteerAttempt>();
   #disposed = false;
   #disposePromise: Promise<void> | null = null;
+  /** Settles once every released binding has given up its claim; replacements register only after it. */
+  #bindingReleases: Promise<void> = Promise.resolve();
   #stale = false;
   #publishedBackgroundWork = false;
   #protectedOperationCount = 0;
+  #nativeHistoryWrites = 0;
   #preparationTail: Promise<void> = Promise.resolve();
   #idleTimer: number | null = null;
   #idleTimerGeneration = 0;
+
+  /** The directory this coordinator's sessions run in, captured when the session runtime was assembled. */
+  get workingDirectory(): string {
+    return this.deps.workingDirectory;
+  }
 
   constructor(private readonly deps: ChatExecutionCoordinatorDeps) {
     this.#supervisor = new ExecutionSessionSupervisor(deps.lifecycleRegistry);
@@ -245,6 +274,11 @@ export class ChatExecutionCoordinator {
     return this.#sessionBinding ? 'idle' : 'absent';
   }
 
+  /** Steering joins the active request's already-resolved instructions. */
+  get systemInstructions(): ProviderSystemInstructions | null {
+    return this.#activeExecution?.submission.configuration.systemInstructions ?? null;
+  }
+
   get snapshot(): ProviderSessionSnapshot | null {
     return this.#sessionBinding?.session.getSnapshot() ?? null;
   }
@@ -259,9 +293,33 @@ export class ChatExecutionCoordinator {
     return binding.session.getCommandSnapshot?.();
   }
 
+  /** Live native background tasks of the current binding's session; empty without one. */
+  getBackgroundTasks(): readonly ProviderBackgroundTask[] {
+    const binding = this.#sessionBinding;
+    if (!binding || !this.#isBindingCurrent(binding)) return [];
+    return binding.session.getBackgroundTasks?.() ?? [];
+  }
+
+  /** Stops one live background task through the session that reported it. */
+  async stopBackgroundTask(taskId: string): Promise<void> {
+    const binding = this.#sessionBinding;
+    if (!binding || !this.#isBindingCurrent(binding) || !binding.session.stopBackgroundTask) {
+      throw new Error('This session cannot stop background tasks.');
+    }
+    await binding.session.stopBackgroundTask(taskId);
+  }
+
   get hasBackgroundWork(): boolean {
     return (this.#sessionBinding?.events.hasBackgroundWork ?? false)
       || (this.#sessionBinding?.session.hasBackgroundWork?.() ?? false);
+  }
+
+  /** The same transition-published projection used by the working indicator. */
+  get publishedBackgroundWork(): boolean { return this.#publishedBackgroundWork; }
+
+  /** Presentation reads tasks through the current binding, so binding a session with tasks or releasing one changes them. */
+  #publishBackgroundTasks(binding: SessionBinding): void {
+    if (binding.session.getBackgroundTasks?.().length) this.deps.onBackgroundTasksChanged?.();
   }
 
   /** Work observers recompute from current state, so only transitions are published. */
@@ -323,9 +381,17 @@ export class ChatExecutionCoordinator {
   }
 
   async #prepareSession(): Promise<void> {
+    // A release can start while this waits; nothing below awaits before registering, so once the barrier is
+    // unchanged after settling, no release can start before the claim.
+    let releases: Promise<void>;
+    do {
+      releases = this.#bindingReleases;
+      await releases;
+    } while (releases !== this.#bindingReleases);
     this.#assertAvailable();
     const conversation = this.#requireConversation();
-    if (this.#sessionBinding && this.#isBindingCurrent(this.#sessionBinding)) return;
+    const current = this.#sessionBinding;
+    if (current && this.#isBindingCurrent(current)) return;
     const backend = this.deps.resolveBackend(conversation.providerId);
     if (backend.providerId !== conversation.providerId) {
       throw new Error(
@@ -333,18 +399,27 @@ export class ChatExecutionCoordinator {
       );
     }
 
-    const supervised = this.#supervisor.acquire(
-      backend,
-      {
-        lifecycle: 'persistent',
-        nativePersistence: 'enabled',
-        resumeSeed: conversation.resumeSeed,
-        vaultWorkingDirectory: this.deps.vaultWorkingDirectory,
-        interactionPort: this.#interactions,
-      },
-      (reason) => this.#handleLeaseInvalidation(reason),
-      (event) => this.#handleSessionEvent(event),
-    );
+    const sessionTools = this.deps.bindSessionTools?.(conversation.conversationId);
+    let supervised;
+    try {
+      supervised = this.#supervisor.acquire(
+        backend,
+        {
+          lifecycle: 'persistent',
+          nativePersistence: 'enabled',
+          resumeSeed: conversation.resumeSeed,
+          workingDirectory: this.deps.workingDirectory,
+          interactionPort: this.#interactions,
+          sessionTools: sessionTools?.port,
+          supportsReviewDenialPicker: true,
+        },
+        (reason, released) => this.#handleLeaseInvalidation(reason, released),
+        (event) => this.#handleSessionEvent(event),
+      );
+    } catch (error) {
+      sessionTools?.dispose();
+      throw error;
+    }
     const binding: SessionBinding = {
       conversation,
       bindingId: this.deps.createId(),
@@ -353,9 +428,11 @@ export class ChatExecutionCoordinator {
       lastSnapshotRevision: -1,
       pendingWorkCount: 0,
       events: new SessionEventStream(supervised.session.sessionInstanceId),
+      sessionTools,
     };
     this.#sessionBinding = binding;
     this.#stale = false;
+    this.#publishBackgroundTasks(binding);
     try {
       this.deps.persistence.registerExecutionBinding(
         conversation.conversationId,
@@ -372,28 +449,36 @@ export class ChatExecutionCoordinator {
   async execute(submission: ChatTurnSubmission, signal?: AbortSignal): Promise<ChatExecutionResult> {
     this.#assertAvailable();
     if (this.#branchRecoveryRequired) throw new ChatExecutionPreHandoffError('Conversation branch recovery must finish before sending.');
-    if (this.#requestController) throw new Error('A chat execution is already active');
-    const controller = new AbortController();
-    this.#requestController = controller;
+    if (this.#foreground) throw new Error('A chat execution is already active');
+    const turn: ForegroundTurn = { controller: new AbortController(), execution: null, kind: 'turn' };
+    this.#foreground = turn;
     const cancel = () => this.cancel();
     signal?.addEventListener('abort', cancel, { once: true });
-    if (signal?.aborted) controller.abort();
+    if (signal?.aborted) turn.controller.abort();
     try {
-      return await this.#runProtectedOperation(() => this.#executeProtected(submission, controller));
+      return await this.#runProtectedOperation(() => this.#executeProtected(submission, turn));
     } finally {
       signal?.removeEventListener('abort', cancel);
-      this.#requestController = null;
+      if (this.#foreground === turn) this.#foreground = null;
     }
+  }
+
+  get #activeExecution(): ActiveExecution | null {
+    const foreground = this.#foreground;
+    return foreground?.kind === 'turn' ? foreground.execution : null;
   }
 
   async #executeProtected(
     submission: ChatTurnSubmission,
-    requestController: AbortController,
+    turn: ForegroundTurn,
   ): Promise<ChatExecutionResult> {
-    const conversation = this.#requireConversation();
+    const requestController = turn.controller;
+    let conversation: ChatExecutionConversationBinding;
     let binding: SessionBinding;
     let run: ProviderExecutionRun;
     try {
+      await this.#replaceChangedHistorySession();
+      conversation = this.#requireConversation();
       throwIfAborted(requestController.signal, 'Turn cancelled before provider handoff');
       await this.prepare();
       throwIfAborted(requestController.signal, 'Turn cancelled before provider handoff');
@@ -417,7 +502,7 @@ export class ChatExecutionCoordinator {
         createExecutionRequest(submission, requestController.signal),
       );
     } catch (error) {
-      throw new ChatExecutionPreHandoffError(error);
+      throw error instanceof ChatExecutionPreHandoffError ? error : new ChatExecutionPreHandoffError(error);
     }
 
     const active: ActiveExecution = {
@@ -427,35 +512,76 @@ export class ChatExecutionCoordinator {
       submission,
       terminationOverride: null,
     };
-    this.#activeExecution = active;
+    turn.execution = active;
 
     try {
       return await this.#consumeRequestedEvents(active);
     } finally {
       this.#interactions.dismissTurn(active.run.turnId, 'native-rejected');
-      if (this.#activeExecution === active) {
-        this.#activeExecution = null;
-      }
+      if (turn.execution === active) turn.execution = null;
     }
   }
 
   cancel(): void {
-    if (this.#requestController?.signal.aborted) return;
-    this.#requestController?.abort();
-    const active = this.#activeExecution;
-    if (!active) {
-      if (this.hasBackgroundWork) this.#sessionBinding?.session.cancel();
-      return;
-    }
+    const foreground = this.#foreground;
+    if (!foreground || foreground.controller.signal.aborted) return;
+    foreground.controller.abort();
+    const active = foreground.kind === 'turn' ? foreground.execution : null;
+    if (!active) return;
     active.terminationOverride = 'cancelled';
-    active.requestController.abort();
     this.#interactions.dismissTurn(active.run.turnId, 'cancelled');
     active.run.cancel();
   }
 
+  /** Stops provider background work; an active foreground execution is cancelled through `cancel`. */
+  cancelBackgroundWork(): void {
+    if (this.#activeExecution || !this.hasBackgroundWork) return;
+    this.#sessionBinding?.session.cancel();
+  }
+
+  get isWritingNativeHistory(): boolean { return this.#nativeHistoryWrites > 0; }
+
+  /** Picker operations belong to the session and never create a turn or a steer boundary. */
+  async approveRecentDenial(): Promise<'approved' | 'empty' | 'dismissed'> {
+    return this.#runProtectedOperation(async () => {
+      const binding = this.#sessionBinding;
+      const denials = binding?.session.getReviewDenials?.();
+      if (!binding || !denials?.length) return 'empty';
+      const isCurrent = () => this.#isBindingCurrent(binding);
+      const interactionId = this.deps.createId();
+      try {
+        const response = await this.#interactions.requestApproval({
+          interactionId, sessionInstanceId: binding.session.sessionInstanceId, turnId: interactionId,
+          kind: 'approval', toolName: '/approve', description: t('chat.approval.review.pickerSubtitle'), input: {},
+          presentation: 'action-picker',
+          decisionOptions: denials.map(({ value, label, description, action }) => ({ value, label, description, action })),
+        }, new AbortController().signal, isCurrent);
+        const selected = denials.find(option => option.value === response.value);
+        if (!selected) return 'dismissed';
+        // The session pool checks for prior external changes and records the settled revision.
+        this.#nativeHistoryWrites++;
+        try {
+          const historyMatches = await this.deps.onNativeHistoryWriteChanged?.(true);
+          // An approval would land in history the selected denial may no longer belong to.
+          if (historyMatches === false || !isCurrent()) return 'dismissed';
+          await this.deps.persistence.assertConversationExecutionAuthority(
+            binding.conversation.conversationId, binding.bindingId, binding.generation,
+          );
+          return isCurrent() && await selected.approve() ? 'approved' : 'dismissed';
+        } finally {
+          this.#nativeHistoryWrites--;
+          await this.deps.onNativeHistoryWriteChanged?.(this.isWritingNativeHistory);
+        }
+      } catch (error) {
+        if (error instanceof ChatExecutionInteractionStaleError) return 'dismissed';
+        throw error;
+      }
+    });
+  }
+
   async steer(submission: ChatTurnSubmission, signal?: AbortSignal): Promise<ChatSteerOutcome> {
     const controller = new AbortController();
-    const sources = [signal, this.#requestController?.signal];
+    const sources = [signal, this.#foreground?.controller.signal];
     const cancel = () => controller.abort();
     for (const source of sources) {
       source?.addEventListener('abort', cancel, { once: true });
@@ -529,6 +655,11 @@ export class ChatExecutionCoordinator {
     }
   }
 
+  /** Submitted input retained until its echo or binding disposal, independently of the active queue entry. */
+  getSteerSubmission(inputId: string): ChatTurnSubmission | undefined {
+    return this.#pendingSteerAttempts.get(inputId)?.submission;
+  }
+
   async acceptSteerFromProviderEvent(
     submissionId: string,
     nativeUserMessageId?: string,
@@ -589,11 +720,12 @@ export class ChatExecutionCoordinator {
     if (this.#branchRecoveryRequired && 'userMessageId' in request) {
       return { status: 'recovery-required', error: 'Reconcile the current branch before navigating again.' };
     }
-    if (this.#requestController || this.#protectedOperationCount > 0 || this.hasBackgroundWork || this.#interactions.hasPending) {
+    if (this.#foreground || this.#protectedOperationCount > 0 || this.hasBackgroundWork || this.#interactions.hasPending) {
       return { status: 'failed', error: 'Conversation is busy.' };
     }
     const controller = new AbortController();
-    this.#requestController = controller;
+    const operation: ForegroundOperation = { controller, kind: 'branch' };
+    this.#foreground = operation;
     const conversation = this.#conversation;
     const abort = () => controller.abort(request.signal?.reason);
     request.signal?.addEventListener('abort', abort, { once: true });
@@ -627,7 +759,7 @@ export class ChatExecutionCoordinator {
       return { status: 'failed', error: String(error) };
     } finally {
       request.signal?.removeEventListener('abort', abort);
-      this.#requestController = null;
+      if (this.#foreground === operation) this.#foreground = null;
     }
   }
 
@@ -702,7 +834,8 @@ export class ChatExecutionCoordinator {
     this.#pendingSteerAttempts.clear();
     this.#disposePromise = this.#preparationTail
       .catch(() => undefined)
-      .then(() => this.#releaseSessionBinding());
+      .then(() => this.#releaseSessionBinding())
+      .then(() => this.#bindingReleases);
     return this.#disposePromise;
   }
 
@@ -715,8 +848,8 @@ export class ChatExecutionCoordinator {
       && this.#protectedOperationCount === 0
       && this.#activeExecution === null
       && !this.#interactions.hasPending
-      && this.#pendingSteerAttempts.size === 0
       && !binding.session.hasBackgroundWork?.()
+      && !binding.session.blocksIdleRelease?.()
       && !binding.events.hasBackgroundWork
       && binding.pendingWorkCount === 0
       && (this.deps.isOwnerIdle?.() ?? true),
@@ -741,16 +874,58 @@ export class ChatExecutionCoordinator {
     this.#idleTimer = null;
   }
 
+  /**
+   * Native history changed outside Claudian, so the provider process's context predates it. Releases it
+   * now when idle; otherwise (a native task still runs in it) it stays bound for that work, and the next
+   * send replaces it once it can be released, or is refused while it cannot.
+   */
+  releaseForChangedHistory(): Promise<void> {
+    return this.#enqueuePreparation(async () => {
+      const binding = this.#sessionBinding;
+      if (!binding) return;
+      binding.nativeHistoryChanged = true;
+      await this.#releaseIdleBinding();
+    });
+  }
+
+  /**
+   * A session kept for a native task when its history changed is replaced before the next turn, resuming
+   * from the stored binding: the conversation may have gained its native session after this one bound.
+   */
+  async #replaceChangedHistorySession(): Promise<void> {
+    const stale = this.#sessionBinding;
+    if (!stale?.nativeHistoryChanged || !this.#isBindingCurrent(stale)) return;
+    if (stale.session.blocksIdleRelease?.() || this.hasBackgroundWork) {
+      const reason = t('chat.changedOutsideWithBackgroundTask');
+      throw new ChatExecutionPreHandoffError(reason, reason);
+    }
+    await this.#enqueuePreparation(async () => {
+      if (this.#sessionBinding !== stale) return;
+      await this.#persistSnapshot(stale, stale.session.getSnapshot());
+      if (this.#sessionBinding === stale) await this.#releaseSessionBinding();
+    });
+    const bound = this.#conversation;
+    if (!bound || !this.deps.loadConversationBinding) return;
+    const stored = await this.deps.loadConversationBinding(bound.conversationId);
+    if (stored && this.#conversation === bound && !this.#sessionBinding && stored.providerId === bound.providerId) {
+      this.#conversation = stored;
+    }
+  }
+
+  async #releaseIdleBinding(isCurrent: () => boolean = () => true): Promise<void> {
+    const binding = this.#sessionBinding;
+    if (!binding || !isCurrent() || !this.#isIdle()) return;
+    await this.#persistSnapshot(binding, binding.session.getSnapshot());
+    if (this.#sessionBinding !== binding || !isCurrent() || !this.#isIdle()) return;
+    await this.#releaseSessionBinding();
+    this.deps.onIdleRelease?.();
+  }
+
   async #releaseIdleSession(generation: number): Promise<void> {
     const binding = this.#sessionBinding;
     if (!binding || generation !== this.#idleTimerGeneration) return;
     try {
-      if (!this.#isIdle()) return;
-      await this.#persistSnapshot(binding, binding.session.getSnapshot());
-      if (this.#sessionBinding === binding && generation === this.#idleTimerGeneration && this.#isIdle()) {
-        await this.#releaseSessionBinding();
-        this.deps.onIdleRelease?.();
-      }
+      await this.#releaseIdleBinding(() => generation === this.#idleTimerGeneration);
     } finally {
       // Retry busy or failed releases without replacing a newer activity timer.
       if (this.#sessionBinding === binding && generation === this.#idleTimerGeneration) {
@@ -798,15 +973,13 @@ export class ChatExecutionCoordinator {
     );
 
     const { accepted, nativeUserMessageId, nativeAssistantMessageId, nativeCheckpointId } = identity;
-    if (isDefinitePreHandoffRejection(terminal, accepted)) {
-      throw new ChatExecutionPreHandoffError(
-        sinkFailure.value?.error ?? terminal,
-      );
+    const rejection = definitePreHandoffRejection(terminal, accepted);
+    if (rejection) {
+      throw sinkFailure.value
+        ? new ChatExecutionPreHandoffError(sinkFailure.value.error)
+        : new ChatExecutionPreHandoffError(rejection, rejection.message);
     }
-    const unacceptedMissingSession = isUnacceptedMissingSession(terminal, accepted);
-    const missingSessionTerminal = terminal?.type === 'execution_error'
-      && terminal.category === 'provider-session-missing';
-    if (sinkFailure.value && !missingSessionTerminal) {
+    if (sinkFailure.value) {
       throw sinkFailure.value.error;
     }
 
@@ -837,66 +1010,12 @@ export class ChatExecutionCoordinator {
         nativeAssistantMessageId,
       };
     }
-    if (terminal.category === 'provider-session-missing') {
-      let resolution: MissingProviderSessionResolution;
-      try {
-        resolution = await this.deps.resolveMissingProviderSession(
-          active.binding.conversation.conversationId,
-          terminal.missingProviderSessionId,
-        );
-      } catch (error) {
-        if (unacceptedMissingSession) {
-          throw new ChatExecutionPreHandoffError(error);
-        }
-        throw error;
-      }
-      if (
-        this.#conversation?.conversationId
-          !== active.binding.conversation.conversationId
-      ) {
-        if (sinkFailure.value) throw sinkFailure.value.error;
-        return createInterruptedResult('invalidated', accepted);
-      }
-      try {
-        if (this.#sessionBinding === active.binding) {
-          await this.#releaseSessionBinding();
-        }
-        if (resolution === 'deleted' || resolution === 'not_found') {
-          this.#conversation = null;
-        } else if (resolution === 'reset' && this.#conversation) {
-          this.#conversation = {
-            ...this.#conversation,
-            resumeSeed: undefined,
-          };
-        }
-        this.#stale = resolution !== 'deleted' && resolution !== 'not_found';
-      } catch (error) {
-        if (unacceptedMissingSession) {
-          throw new ChatExecutionPreHandoffError(error);
-        }
-        throw error;
-      }
-      if (sinkFailure.value) {
-        if (unacceptedMissingSession) {
-          throw new ChatExecutionPreHandoffError(sinkFailure.value.error);
-        }
-        throw sinkFailure.value.error;
-      }
-      return {
-        status: 'missing-session',
-        accepted,
-        nativeUserMessageId,
-        nativeAssistantMessageId,
-        error: terminal,
-        missingSessionResolution: resolution,
-      };
-    }
     return {
       status: 'error',
       accepted,
       nativeUserMessageId,
       nativeAssistantMessageId,
-      error: terminal,
+      error: presentExecutionError(terminal),
     };
   }
 
@@ -905,10 +1024,14 @@ export class ChatExecutionCoordinator {
     if (!binding || !this.#isBindingCurrent(binding)) return;
     const admitted = binding.events.accept(event, binding.model);
     if (!admitted) return;
-    if (event.type === 'background_turn_started') {
-      this.#publishBackgroundWork();
+    this.#publishBackgroundWork();
+    // Display-only: presentation reads the live set through the binding. The idle period restarts,
+    // as for any session event: a provider may follow ended work with a turn of its own.
+    if (admitted.type === 'background_tasks_changed') {
+      this.deps.onBackgroundTasksChanged?.();
+      this.#restartIdleTimer();
+      return;
     }
-    if (event.type === 'subagent_updated') this.#publishBackgroundWork();
     const eventWork: Promise<unknown>[] = [];
     if (event.type === 'session_state_changed' || event.type === 'permission_mode_changed') {
       eventWork.push(this.#persistSnapshot(binding, event.snapshot));
@@ -925,7 +1048,6 @@ export class ChatExecutionCoordinator {
     }
     this.#trackBindingWork(binding, Promise.all(eventWork));
     if (event.type === 'background_turn_completed') {
-      this.#publishBackgroundWork();
       this.#restartIdleTimer();
     }
   }
@@ -935,9 +1057,18 @@ export class ChatExecutionCoordinator {
     snapshot: ProviderSessionSnapshot,
     requirePersistence = false,
   ): Promise<void> {
+    if (!this.#isBindingCurrent(binding)) return;
+    await this.#writeSnapshot(binding, snapshot, requirePersistence);
+  }
+
+  /** Writes a newer snapshot under the binding's claim; callers establish that the claim is still held. */
+  async #writeSnapshot(
+    binding: SessionBinding,
+    snapshot: ProviderSessionSnapshot,
+    requirePersistence = false,
+  ): Promise<void> {
     if (
-      !this.#isBindingCurrent(binding)
-      || snapshot.providerId !== binding.conversation.providerId
+      snapshot.providerId !== binding.conversation.providerId
       || snapshot.revision <= binding.lastSnapshotRevision
     ) {
       return;
@@ -971,37 +1102,76 @@ export class ChatExecutionCoordinator {
 
   #handleLeaseInvalidation(
     _reason: ProviderExecutionInvalidationReason,
+    released: Promise<void>,
   ): void {
     const binding = this.#sessionBinding;
     if (!binding) return;
     this.#sessionBinding = null;
+    binding.sessionTools?.dispose();
     this.#publishBackgroundWork();
+    this.#reportBindingReleased(binding);
+    this.#publishBackgroundTasks(binding);
     this.#stale = true;
     this.#pendingSteerAttempts.clear();
     this.#invalidateActiveExecution('invalidated', 'provider-transition');
-    this.deps.persistence.releaseExecutionBinding(
-      binding.conversation.conversationId,
-      binding.bindingId,
-    );
+    const settle = this.#holdReleasedBinding(binding);
+    void this.#trackBindingRelease(settle(released)).catch(error => this.deps.onError?.(error));
     this.#clearIdleTimer();
+  }
+
+  #reportBindingReleased(binding: SessionBinding): void {
+    try {
+      this.deps.onBindingReleased?.(binding.bindingId);
+    } catch (error) {
+      this.deps.onError?.(error);
+    }
   }
 
   async #releaseSessionBinding(): Promise<void> {
     const binding = this.#sessionBinding;
     this.#sessionBinding = null;
+    binding?.sessionTools?.dispose();
+    this.#pendingSteerAttempts.clear();
     this.#clearIdleTimer();
     this.#publishBackgroundWork();
-    try {
-      await this.#supervisor.release();
-    } finally {
-      // Keep the claim until the previous native session has finished disposal.
-      if (binding) {
+    if (binding) this.#reportBindingReleased(binding);
+    if (binding) this.#publishBackgroundTasks(binding);
+    const settle = binding ? this.#holdReleasedBinding(binding) : null;
+    const release = this.#supervisor.release();
+    await (settle ? this.#trackBindingRelease(settle(release)) : release);
+  }
+
+  /**
+   * Release can settle provider state after event routing ends (Pi follows a stopped turn's native leaf once
+   * its process exits). Listening from before the release starts, the returned step persists that state while
+   * the claim is still held, then gives the claim up once the native session has finished disposal. The final
+   * disposed announcement only reports teardown, and may carry state the release's caller already reset.
+   */
+  #trackBindingRelease(release: Promise<void>): Promise<void> {
+    const settled = release.catch(() => undefined);
+    this.#bindingReleases = Promise.all([this.#bindingReleases, settled]).then(() => undefined);
+    return release;
+  }
+
+  #holdReleasedBinding(binding: SessionBinding): (release: Promise<void>) => Promise<void> {
+    let settled: ProviderSessionSnapshot | undefined;
+    const stopListening = binding.session.onEvent((event) => {
+      if (event.type === 'session_state_changed' && event.snapshot.status !== 'disposed') {
+        settled = event.snapshot;
+      }
+    });
+    return async (release) => {
+      try {
+        await release;
+        if (settled) await this.#writeSnapshot(binding, settled).catch(error => this.deps.onError?.(error));
+      } finally {
+        stopListening();
         this.deps.persistence.releaseExecutionBinding(
           binding.conversation.conversationId,
           binding.bindingId,
         );
       }
-    }
+    };
   }
 
   async #runProtectedOperation<T>(operation: () => Promise<T>): Promise<T> {
@@ -1116,6 +1286,7 @@ function createExecutionRequest(
   signal: AbortSignal,
 ): ProviderExecutionRequest {
   return {
+    inputId: submission.submissionId,
     input: [
       ...(submission.canonicalText
         ? [{ type: 'text' as const, text: submission.canonicalText }]
@@ -1156,30 +1327,14 @@ function createInterruptedResult(
   };
 }
 
-function isDefinitePreHandoffRejection(
+function definitePreHandoffRejection(
   terminal: Extract<
     ProviderExecutionEvent,
     { type: 'turn_completed' | 'cancelled' | 'execution_error' }
   > | undefined,
   accepted: boolean,
-): boolean {
-  return (
-    !accepted
-    && terminal?.type === 'execution_error'
-    && terminal.category === 'configuration'
-  );
-}
-
-function isUnacceptedMissingSession(
-  terminal: Extract<
-    ProviderExecutionEvent,
-    { type: 'turn_completed' | 'cancelled' | 'execution_error' }
-  > | undefined,
-  accepted: boolean,
-): boolean {
-  return (
-    !accepted
-    && terminal?.type === 'execution_error'
-    && terminal.category === 'provider-session-missing'
-  );
+): Extract<ProviderExecutionEvent, { type: 'execution_error' }> | null {
+  return !accepted && terminal?.type === 'execution_error' && terminal.category === 'configuration'
+    ? terminal
+    : null;
 }

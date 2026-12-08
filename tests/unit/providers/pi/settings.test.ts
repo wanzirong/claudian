@@ -1,19 +1,14 @@
-const mockGetHostnameKey = jest.fn(() => 'host-a');
-
-import '@/providers';
-
 import { ProviderSettingsCoordinator } from '@/core/providers/ProviderSettingsCoordinator';
-import { piSettingsReconciler } from '@/providers/pi/env/PiSettingsReconciler';
+import { registerProviderModules } from '@/core/providers/registerProviderModules';
+import { claudeProviderRegistration } from '@/providers/claude/registration';
+import { normalizePiVisibleModels } from '@/providers/pi/config';
+import { piProviderRegistration } from '@/providers/pi/registration';
 import {
   getPiProviderSettings,
-  normalizePiVisibleModels,
   updatePiProviderSettings
 } from '@/providers/pi/settings';
 
-jest.mock('@/core/device/InstallationKey', () => ({
-  ...jest.requireActual('@/core/device/InstallationKey'),
-  getInstallationKey: () => mockGetHostnameKey(),
-}));
+registerProviderModules([claudeProviderRegistration, piProviderRegistration]);
 
 describe('Pi settings normalization', () => {
   const discoveredModels = [
@@ -38,12 +33,10 @@ describe('Pi settings normalization', () => {
   ];
 
   beforeEach(() => {
-    jest.clearAllMocks();
-    mockGetHostnameKey.mockReturnValue('host-a');
+    vi.clearAllMocks();
   });
 
   it('preserves hostname-scoped CLI paths without assigning them to the current device', () => {
-    mockGetHostnameKey.mockReturnValue('device:current');
 
     expect(getPiProviderSettings({
       providerConfigs: {
@@ -79,7 +72,7 @@ describe('Pi settings normalization', () => {
       'pi:anthropic/claude-sonnet-4',
       'pi:missing/model',
       'openai/gpt-5',
-    ], discoveredModels)).toEqual(['pi:anthropic/claude-sonnet-4', 'pi:missing/model']);
+    ])).toEqual(['pi:anthropic/claude-sonnet-4', 'pi:missing/model']);
   });
 
   it('normalizes aliases and defaults unsupported preferred thinking to High', () => {
@@ -142,34 +135,6 @@ describe('Pi settings normalization', () => {
       titleGenerationModel: '',
     };
 
-    expect(getPiProviderSettings(settings).modelAliases).toEqual({
-      'pi:old-provider/old-model': 'Legacy model',
-    });
-    expect(getPiProviderSettings(settings).preferredThinkingByModel).toEqual({
-      'pi:old-provider/old-model': 'high',
-    });
-  });
-
-  it('preserves selected model metadata during model variant reconciliation when discovery is stale', () => {
-    const settings: Record<string, unknown> = {
-      model: 'pi:old-provider/old-model',
-      providerConfigs: {
-        pi: {
-          discoveredModels,
-          modelAliases: {
-            'pi:old-provider/old-model': 'Legacy model',
-          },
-          preferredThinkingByModel: {
-            'pi:old-provider/old-model': 'high',
-          },
-          visibleModels: ['pi:anthropic/claude-sonnet-4'],
-        },
-      },
-      savedProviderModel: {},
-      titleGenerationModel: '',
-    };
-
-    expect(piSettingsReconciler.normalizeModelVariantSettings(settings)).toBe(false);
     expect(getPiProviderSettings(settings).modelAliases).toEqual({
       'pi:old-provider/old-model': 'Legacy model',
     });

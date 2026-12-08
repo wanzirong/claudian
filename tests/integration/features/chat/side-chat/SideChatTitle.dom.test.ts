@@ -1,4 +1,4 @@
-/** @jest-environment jsdom */
+/** @vitest-environment jsdom */
 import '@/providers';
 
 import { claudeCatalogFixture } from '@test/helpers/claudeModels';
@@ -14,7 +14,7 @@ afterEach(async () => {
 });
 
 it('generates a side title from its initial prompt without blocking chat or changing destination', async () => {
-  const harness = createHarness({ settings: {
+  const harness = await createHarness({ settings: {
     enableAutoTitleGeneration: true,
     titleGenerationModel: 'haiku',
     providerConfigs: { claude: claudeCatalogFixture(['haiku']) },
@@ -37,7 +37,9 @@ it('generates a side title from its initial prompt without blocking chat or chan
   harness.controller.collapse();
   titles.sessions[0].emitText('Alternative design');
   titles.sessions[0].complete();
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Alternative design' })).toBeTruthy());
+  // The collapsed chip keeps its short label; the generated title shows in its tooltip.
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Side chat' }).getAttribute('title')).toContain('Alternative design'));
+  expect(screen.queryByRole('button', { name: 'Alternative design' })).toBeNull();
   expect(harness.controller.destination).toBe('main');
   harness.backend.latest.establishChild('child-session');
   harness.backend.latest.complete();
@@ -54,7 +56,7 @@ it('generates a side title from its initial prompt without blocking chat or chan
 });
 
 it('keeps the generic title without launching title generation when disabled', async () => {
-  const harness = createHarness({ settings: { enableAutoTitleGeneration: false } });
+  const harness = await createHarness({ settings: { enableAutoTitleGeneration: false } });
   const titles = {
     get sessions() {
       return harness.backend.sessions.filter(session => session.requests[0]?.toolPolicy.kind === 'passive');
@@ -68,7 +70,7 @@ it('keeps the generic title without launching title generation when disabled', a
 });
 
 it('retains the initial prompt fallback if the title request fails', async () => {
-  const harness = createHarness({ settings: {
+  const harness = await createHarness({ settings: {
     enableAutoTitleGeneration: true,
     titleGenerationModel: 'haiku',
     providerConfigs: { claude: claudeCatalogFixture(['haiku']) },
@@ -88,7 +90,7 @@ it('retains the initial prompt fallback if the title request fails', async () =>
 });
 
 it('cancels a discarded side title without disturbing its replacement', async () => {
-  const harness = createHarness({ settings: {
+  const harness = await createHarness({ settings: {
     enableAutoTitleGeneration: true,
     titleGenerationModel: 'haiku',
     providerConfigs: { claude: claudeCatalogFixture(['haiku']) },
@@ -115,7 +117,7 @@ it('cancels a discarded side title without disturbing its replacement', async ()
 });
 
 it('keeps the prompt title without a provider request until a title model is selected', async () => {
-  const harness = createHarness({ settings: {
+  const harness = await createHarness({ settings: {
     enableAutoTitleGeneration: true,
     titleGenerationModel: '',
     providerConfigs: { claude: claudeCatalogFixture(['haiku']) },

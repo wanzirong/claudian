@@ -2,6 +2,8 @@ import { Notice } from 'obsidian';
 
 import type { ConversationMeta, SessionAutoArchiveAfter } from '@/core/types';
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
+import { t } from '@/i18n/i18n';
+import { SerialQueue } from '@/utils/SerialQueue';
 
 const DAY_MS = 86_400_000;
 const AUTO_ARCHIVE_AFTER_DAYS: Record<SessionAutoArchiveAfter, number | null> = {
@@ -20,7 +22,7 @@ type InactiveSessionArchiverHost = Pick<
 
 /** Archives unpinned sessions that have been inactive past the configured threshold. */
 export class InactiveSessionArchiver {
-  private tail: Promise<void> = Promise.resolve();
+  private readonly queue = new SerialQueue();
   private disposed = false;
 
   constructor(
@@ -32,7 +34,7 @@ export class InactiveSessionArchiver {
   request(): void {
     if (this.disposed) return;
     void this.run().catch(() => {
-      new Notice('Failed to auto-archive inactive sessions');
+      new Notice(t('chat.lifecycleFeedback.autoFailed'));
     });
   }
 
@@ -43,9 +45,7 @@ export class InactiveSessionArchiver {
 
   /** Serialized so overlapping triggers never archive from a stale list. */
   run(): Promise<void> {
-    const next = this.tail.then(() => this.archiveInactive());
-    this.tail = next.catch(() => undefined);
-    return next;
+    return this.queue.run(() => this.archiveInactive());
   }
 
   private async archiveInactive(): Promise<void> {
@@ -74,6 +74,8 @@ export class InactiveSessionArchiver {
       conversation => isEligible(conversation, this.host.getWorkspaceConversationIds()),
     );
     if (archivedCount === 0) return;
-    new Notice(`Auto-archived ${archivedCount} inactive ${archivedCount === 1 ? 'session' : 'sessions'}`);
+    new Notice(t(archivedCount === 1
+      ? 'chat.lifecycleFeedback.autoOne'
+      : 'chat.lifecycleFeedback.autoOther', { count: archivedCount }));
   }
 }

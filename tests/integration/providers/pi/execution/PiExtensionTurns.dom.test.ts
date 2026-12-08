@@ -1,18 +1,26 @@
-/** @jest-environment jsdom */
-import '@/providers';
+/** @vitest-environment jsdom */
 
-import { waitFor, within } from '@testing-library/dom';
+import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
+import { createProjectsFake } from '@test/helpers/features/chat/ProjectsFake';
+import { createSessionRuntimePool } from '@test/helpers/features/chat/SessionRuntimePoolHarness';
+import { fireEvent, waitFor, within } from '@testing-library/dom';
 import { App, Component, MarkdownRenderer } from 'obsidian';
 
-import { ProviderExecutionLifecycleRegistry } from '@/core/execution';
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
+import { registerProviderModules } from '@/core/providers/registerProviderModules';
 import type { ClaudianSettings, Conversation } from '@/core/types';
-import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
+import { SessionMessagingService } from '@/features/chat/session-messaging/SessionMessagingService';
 import { activateTab, destroyTab } from '@/features/chat/tabs/TabLifecycle';
 import { createTabRuntime } from '@/features/chat/tabs/TabRuntimeFactory';
+import { formatActivityPreview } from '@/features/chat/zen/activityPreview';
+import { claudeProviderRegistration } from '@/providers/claude/registration';
 import { PiExecutionBackend, type PiExecutionKernel, type PiExecutionKernelCallbacks } from '@/providers/pi/execution';
+import { piProviderRegistration } from '@/providers/pi/registration';
+import { PiExtensionUIBridge } from '@/providers/pi/runtime/PiExtensionUIBridge';
 import type { PiLaunchSpec } from '@/providers/pi/runtime/PiLaunchSpecBuilder';
 import { VaultMentionDataProvider } from '@/shared/mention/VaultMentionDataProvider';
+
+registerProviderModules([claudeProviderRegistration, piProviderRegistration]);
 
 const MODEL = 'pi:anthropic/claude-sonnet-4';
 
@@ -43,6 +51,13 @@ class ScriptedPiKernel implements PiExecutionKernel {
     return {} as T;
   }
 
+  /** Extension notifications pass through the real native-UI bridge into this session. */
+  notify(notifyType: string | undefined): void {
+    const transport = { send: () => { throw new Error('A notification must not request a native response'); } };
+    new PiExtensionUIBridge(transport, null, this.callbacks.onExtensionChunk)
+      .handleRequest({ type: 'extension_ui_request', method: 'notify', message: 'Extension policy message', notifyType });
+  }
+
   /** One assistant message that thinks, then answers without calling tools. */
   answer(text: string): void {
     this.emit({ message: { role: 'assistant' }, type: 'message_start' });
@@ -51,12 +66,24 @@ class ScriptedPiKernel implements PiExecutionKernel {
     this.emit({ message: { role: 'assistant', stopReason: 'stop', timestamp: Date.now() }, type: 'message_end' });
   }
 
+  /** A completed native tool call, as Pi reports extension tools such as Peeps. */
+  tool(toolCallId: string, toolName: string, args: Record<string, unknown>, details: Record<string, unknown>): void {
+    this.emit({ args, toolCallId, toolName, type: 'tool_execution_start' });
+    this.emit({
+      isError: false,
+      result: { content: [{ text: JSON.stringify(details), type: 'text' }], details },
+      toolCallId,
+      toolName,
+      type: 'tool_execution_end',
+    });
+  }
+
   /** A Peeps result delivered with `pi.sendMessage({ display: true })`. */
   result(runId: string, text: string): void {
     const message = {
       content: `[Peeps automated result — ${runId} — answer]\n${text}`,
       customType: 'peeps-result',
-      details: { runId, status: 'answer' },
+      details: { owner: 'pi-session', results: [{ runId, seq: 1, status: 'answer' }] },
       display: true,
       role: 'custom',
     };
@@ -80,12 +107,12 @@ beforeEach(() => {
     toggleClass(this: HTMLElement, name: string, enabled: boolean) { this.classList.toggle(name, enabled); },
     scrollIntoView() {},
   });
-  jest.mocked(MarkdownRenderer.render).mockImplementation(async (_app, markdown, el) => {
+  vi.mocked(MarkdownRenderer.render).mockImplementation(async (_app, markdown, el) => {
     (el as HTMLElement).createEl('p', { text: markdown });
   });
 });
 afterEach(() => {
-  jest.restoreAllMocks();
+  vi.restoreAllMocks();
   document.body.replaceChildren();
 });
 
@@ -94,7 +121,6 @@ async function createPiView() {
   Object.assign(app.vault.adapter, { basePath: '/vault' });
   Object.assign(app.vault, { on: () => ({}), offref() {} });
   Object.assign(app.workspace, { getActiveViewOfType: () => null });
-  const lifecycleRegistry = new ProviderExecutionLifecycleRegistry();
   const settings = {
     model: MODEL, effortLevel: 'off', permissionMode: 'normal',
     enableAutoTitleGeneration: false, excludedTags: [], mediaFolder: '', systemPrompt: '', userName: '',
@@ -106,59 +132,56 @@ async function createPiView() {
       enabled: true,
       visibleModels: [MODEL],
     } },
-  } as unknown as ClaudianSettings;
+  } satisfies Partial<ClaudianSettings>;
   const conversation = {
     id: 'conversation-1', providerId: 'pi', selectedModel: MODEL, messages: [],
-  } as unknown as Conversation;
-  const providerHost = {
-    app, settings, executionLifecycleRegistry: lifecycleRegistry,
-    getResolvedProviderCliPath: async () => '/bin/pi',
-    getActiveEnvironmentVariables: () => '',
-  };
-  const kernels: ScriptedPiKernel[] = [];
-  const backend = new PiExecutionBackend(providerHost as never, {
-    commandCatalog: { setCommandSnapshot() {} } as never,
-  }, {
-    createKernel: (spec, callbacks) => {
-      const kernel = new ScriptedPiKernel(spec, callbacks);
-      kernels.push(kernel);
-      return kernel;
-    },
-  });
-  jest.spyOn(ProviderRegistry, 'createExecutionBackend').mockReturnValue(backend);
-  const plugin = {
-    app, settings, providerHost,
+    title: 'Pi extension', createdAt: 1, lastActivityAt: 1, sessionId: null,
+  } satisfies Conversation;
+  const pool = createSessionRuntimePool(() => plugin);
+  const messaging = new SessionMessagingService({ getHost: () => plugin, getActiveConversationId: () => conversation.id, refreshModelControls: () => undefined });
+  const plugin = await createChatFeatureHost({
+    sessionRuntimes: pool,
+    bindSessionTools: id => messaging.bindSessionTools(id),
+    app, settings,
     executionPersistence: {
       registerExecutionBinding() {}, releaseExecutionBinding() {},
       assertConversationExecutionAuthority: async () => {},
       persistExecutionSnapshot: async () => true,
       recordConversationActivity: async () => {},
     },
-    getSessionSnapshotDirectory: () => '/tmp/claudian-sessions',
-    getCommittedSettings: () => settings,
-    getActiveEnvironmentVariables: () => '',
     getConversationSummary: () => conversation,
-    getConversationSync: () => conversation,
+    projects: createProjectsFake(),
+    getConversationMetadata: () => conversation,
     getConversationById: async () => conversation,
-    getConversationList: () => [conversation],
+    getConversationList: () => [{ ...conversation, messageCount: 0, preview: '' }],
     renameConversation: async () => {},
     updateConversation: async () => {},
-    mutateSettings: async (mutate: (settings: ClaudianSettings) => void) => mutate(settings),
     chatModelSelection: { beginIntent: () => 1, commitIntent: async () => true },
-  } as unknown as ChatFeatureHost;
+  });
+  vi.spyOn(plugin.providerHost, 'getResolvedProviderCliPath').mockResolvedValue('/bin/pi');
+  const kernels: ScriptedPiKernel[] = [];
+  const backend = new PiExecutionBackend(plugin.providerHost.getRuntimeHost('pi'), {
+    createKernel: (spec, callbacks) => {
+      const kernel = new ScriptedPiKernel(spec, callbacks);
+      kernels.push(kernel);
+      return kernel;
+    },
+  });
+  vi.spyOn(ProviderRegistry, 'createExecutionBackend').mockReturnValue(backend);
   const tab = await createTabRuntime({
     plugin, conversation, component: new Component(),
     containerEl: document.body.createDiv(),
     mentionDataProvider: new VaultMentionDataProvider(plugin.app),
     getProviderCatalogConfig: () => null, isRuntimeLive: () => true,
+    openConversation: async () => {}, startNewConversation: async () => {},
   });
-  tab.hydrationState = 'ready';
+  await tab.session.runtime.model.hydrate();
   await tab.executionCoordinator.bindConversation({ conversationId: conversation.id, providerId: 'pi' });
   await tab.executionCoordinator.prepare();
   activateTab(tab);
   return {
     tab, kernels,
-    dispose: async () => { await destroyTab(tab); await lifecycleRegistry.dispose(); },
+    dispose: async () => { await destroyTab(tab); await messaging.dispose(); await plugin.providerHost.executionLifecycleRegistry.dispose(); },
   };
 }
 
@@ -167,6 +190,14 @@ type PiView = Awaited<ReturnType<typeof createPiView>>;
 function responseElements(view: PiView): HTMLElement[] {
   return Array.from(view.tab.dom.messagesEl.querySelectorAll<HTMLElement>('.claudian-message-assistant'))
     .filter(element => !element.hidden);
+}
+
+/** The spawn's one transcript card: an ordinary card for the real call, with the agent's status. */
+function spawnCard(view: PiView): HTMLElement {
+  const cards = view.tab.dom.messagesEl.querySelectorAll<HTMLElement>('.claudian-tool-call[data-tool-id="spawn-1"]');
+  expect(cards).toHaveLength(1);
+  expect(cards[0].classList.contains('claudian-agent-tool-call')).toBe(true);
+  return cards[0];
 }
 
 function disclosures(element: HTMLElement): string[] {
@@ -193,6 +224,27 @@ async function sendPrompt(view: PiView, text: string, script: (kernel: ScriptedP
 function later(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 20));
 }
+
+it.each([
+  ['warning', 'Warning'], ['error', 'Warning'], ['info', 'Notice'], [undefined, 'Notice'],
+])('renders extension notification severity %s as %s without terminating the turn', async (notifyType, label) => {
+  const view = await createPiView();
+  try {
+    await sendPrompt(view, 'Check policy', async kernel => {
+      kernel.emit({ type: 'agent_start' });
+      kernel.notify(notifyType);
+      await waitFor(() => expect(view.tab.dom.messagesEl.textContent).toContain(`**${label}:** Extension policy message`));
+      expect(view.tab.state.isStreaming).toBe(true);
+      kernel.answer('The turn continued.');
+      kernel.emit({ messages: [], type: 'agent_end' });
+      kernel.emit({ type: 'agent_settled' });
+    });
+    expect(view.tab.state.isStreaming).toBe(false);
+    expectVisibleAnswer(responseElements(view)[0], 'The turn continued.');
+  } finally {
+    await view.dispose();
+  }
+});
 
 describe('Pi extension-initiated turns in the chat view', () => {
   it('ends the prompt at its answer and renders each later result as a notification with its reply', async () => {
@@ -224,7 +276,7 @@ describe('Pi extension-initiated turns in the chat view', () => {
       await waitFor(() => expect(within(view.tab.dom.messagesEl)
         .getAllByRole('button', { name: 'Task notification' })).toHaveLength(2));
       await waitFor(() => expect(view.tab.executionCoordinator.hasBackgroundWork).toBe(false));
-      await view.tab.session.awaitBackgroundWork();
+      await view.tab.session.runtime.awaitBackgroundWork();
 
       const [prompted, replyA, replyB] = responseElements(view);
       expect(responseElements(view)).toHaveLength(3);
@@ -241,6 +293,149 @@ describe('Pi extension-initiated turns in the chat view', () => {
       expectVisibleAnswer(replyB, 'Reply B.');
       expect(within(replyB).getByText('Result B.')).toBeTruthy();
       expect(view.tab.dom.messagesEl.textContent).not.toContain('Peeps automated result');
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  // Pi streams each call inside the assistant message (start, then complete arguments) before running it.
+  it.each([false, true])('renders a Peeps spawn as one agent card that its later result completes (calls streamed: %s)', async streamed => {
+    const view = await createPiView();
+    try {
+      await sendPrompt(view, 'Delegate the probe', async (kernel) => {
+        kernel.emit({ type: 'agent_start' });
+        kernel.emit({ message: { role: 'assistant' }, type: 'message_start' });
+        const calls = [
+          ['spawn-1', 'peeps_spawn', { label: 'vault probe', task: 'List the vault root.' }],
+          ['inspect-1', 'peeps_inspect', { id: 'run-1' }],
+        ] as const;
+        calls.forEach(([id, toolName, args], contentIndex) => {
+          if (!streamed) return;
+          kernel.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex, id, toolName } });
+          kernel.emit({ type: 'message_update', assistantMessageEvent: {
+            type: 'toolcall_end', contentIndex, toolCall: { type: 'toolCall', id, name: toolName, arguments: args },
+          } });
+        });
+        kernel.emit({ message: { role: 'assistant', stopReason: 'toolUse', timestamp: Date.now() }, type: 'message_end' });
+        kernel.tool('spawn-1', 'peeps_spawn', { label: 'vault probe', task: 'List the vault root.' }, {
+          id: 'run-1', label: 'vault probe', status: 'starting',
+        });
+        kernel.tool('inspect-1', 'peeps_inspect', { id: 'run-1' }, { id: 'run-1', status: 'working' });
+        await later();
+        kernel.answer('Spawned.');
+        kernel.emit({ messages: [], type: 'agent_end' });
+        kernel.emit({ type: 'agent_settled' });
+      });
+      // Work before the answer collapses into its disclosure.
+      await waitFor(() => expect(within(spawnCard(view)).getByLabelText('Status: running')).toBeTruthy());
+      // The spawn's one card is its agent card; status tools keep their ordinary cards.
+      expect(within(view.tab.dom.messagesEl).getByText('peeps_inspect')).toBeTruthy();
+
+      const kernel = view.kernels[0];
+      kernel.emit({ type: 'agent_start' });
+      await later();
+      kernel.result('run-1', 'Inbox, Work, Template.');
+      await later();
+      kernel.answer('The probe finished.');
+      kernel.emit({ messages: [], type: 'agent_end' });
+      kernel.emit({ type: 'agent_settled' });
+      await waitFor(() => expect(view.tab.executionCoordinator.hasBackgroundWork).toBe(false));
+      await view.tab.session.runtime.awaitBackgroundWork();
+
+      const completed = spawnCard(view);
+      expect(within(completed).getByLabelText('Status: completed')).toBeTruthy();
+      const [prompted] = responseElements(view);
+      expect(prompted.contains(completed)).toBe(true);
+      // The prompt is the agent's record (shown in the task panel); the card shows its result.
+      expect(view.tab.state.messages.flatMap(message => message.toolCalls ?? []).find(call => call.id === 'spawn-1')?.subagent)
+        .toMatchObject({ prompt: 'List the vault root.', result: 'Inbox, Work, Template.' });
+      fireEvent.click(within(completed).getByRole('button', { hidden: true, name: /^peeps_spawn - click to expand/ }));
+      expect(within(completed).getByText('Inbox, Work, Template.')).toBeTruthy();
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  // The chat holds tool cards until its buffer flushes; the activity preview names a call as soon as Pi streams it.
+  it('previews a streamed call while its arguments are still streaming', async () => {
+    const view = await createPiView();
+    try {
+      await sendPrompt(view, 'Write the note', async (kernel) => {
+        kernel.emit({ type: 'agent_start' });
+        kernel.emit({ message: { role: 'assistant' }, type: 'message_start' });
+        kernel.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: 'write-1', toolName: 'write' } });
+        kernel.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, delta: '{"path":"note.md","content":"' } });
+        await waitFor(() => expect(formatActivityPreview(view.tab.state)).toMatchObject({ tone: 'working', toolName: 'Write' }));
+        kernel.emit({ message: { role: 'assistant', stopReason: 'aborted', timestamp: Date.now() }, type: 'message_end' });
+        kernel.emit({ messages: [], type: 'agent_end' });
+        kernel.emit({ type: 'agent_settled' });
+      });
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  // Pi never runs a spawn streamed in a reply that failed, so no child starts and the retry answers without it.
+  it('fails the agent card of a streamed spawn whose reply failed', async () => {
+    const view = await createPiView();
+    try {
+      await sendPrompt(view, 'Delegate the probe', async (kernel) => {
+        kernel.emit({ type: 'agent_start' });
+        kernel.emit({ message: { role: 'assistant' }, type: 'message_start' });
+        kernel.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id: 'spawn-1', toolName: 'peeps_spawn' } });
+        kernel.emit({ type: 'message_update', assistantMessageEvent: {
+          type: 'toolcall_end', contentIndex: 0, toolCall: { type: 'toolCall', id: 'spawn-1', name: 'peeps_spawn', arguments: { label: 'vault probe', task: 'List the vault root.' } },
+        } });
+        kernel.emit({ message: { role: 'assistant', stopReason: 'error', errorMessage: '529 overloaded', timestamp: Date.now() }, type: 'message_end' });
+        kernel.emit({ messages: [], type: 'agent_end', willRetry: true });
+        kernel.emit({ attempt: 1, maxAttempts: 3, delayMs: 0, errorMessage: '529 overloaded', type: 'auto_retry_start' });
+        kernel.emit({ type: 'agent_start' });
+        kernel.answer('Recovered.');
+        kernel.emit({ attempt: 1, success: true, type: 'auto_retry_end' });
+        kernel.emit({ messages: [], type: 'agent_end' });
+        kernel.emit({ type: 'agent_settled' });
+      });
+      expect(within(spawnCard(view)).getByLabelText('Status: error')).toBeTruthy();
+      expect(view.tab.dom.messagesEl.querySelectorAll('.claudian-tool-status.status-running')).toHaveLength(0);
+    } finally {
+      await view.dispose();
+    }
+  });
+
+  // A call streamed in a reply that failed never runs; the retry streams and runs the call again under a new id.
+  it('leaves no running tool card for a streamed call whose attempt failed and was retried', async () => {
+    const view = await createPiView();
+    try {
+      await sendPrompt(view, 'Read the note', async (kernel) => {
+        const streamCall = (id: string) => {
+          kernel.emit({ message: { role: 'assistant' }, type: 'message_start' });
+          kernel.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', contentIndex: 0, id, toolName: 'read' } });
+          kernel.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 0, delta: '{"path":' } });
+        };
+        kernel.emit({ type: 'agent_start' });
+        streamCall('call-1');
+        kernel.emit({ message: { role: 'assistant', stopReason: 'error', errorMessage: '529 overloaded', timestamp: Date.now() }, type: 'message_end' });
+        kernel.emit({ messages: [], type: 'agent_end', willRetry: true });
+        kernel.emit({ attempt: 1, maxAttempts: 3, delayMs: 0, errorMessage: '529 overloaded', type: 'auto_retry_start' });
+        kernel.emit({ type: 'agent_start' });
+        streamCall('call-2');
+        kernel.emit({ type: 'message_update', assistantMessageEvent: {
+          type: 'toolcall_end', contentIndex: 0, toolCall: { type: 'toolCall', id: 'call-2', name: 'read', arguments: { path: 'note.md' } },
+        } });
+        kernel.emit({ message: { role: 'assistant', stopReason: 'toolUse', timestamp: Date.now() }, type: 'message_end' });
+        kernel.emit({ args: { path: 'note.md' }, toolCallId: 'call-2', toolName: 'read', type: 'tool_execution_start' });
+        kernel.emit({ isError: false, result: { content: [{ text: 'Note body', type: 'text' }] }, toolCallId: 'call-2', toolName: 'read', type: 'tool_execution_end' });
+        kernel.answer('Recovered.');
+        kernel.emit({ attempt: 1, success: true, type: 'auto_retry_end' });
+        kernel.emit({ messages: [], type: 'agent_end' });
+        kernel.emit({ type: 'agent_settled' });
+      });
+      // The failed attempt's card ends failed with its reply; the retried call completes; neither spins after the turn.
+      const status = (id: string) => view.tab.state.messages.flatMap(message => message.toolCalls ?? []).find(call => call.id === id)?.status;
+      expect([status('call-1'), status('call-2')]).toEqual(['error', 'completed']);
+      expect(view.tab.dom.messagesEl.querySelectorAll('.claudian-tool-call')).toHaveLength(2);
+      expect(view.tab.dom.messagesEl.querySelectorAll('.claudian-tool-status.status-running')).toHaveLength(0);
+      expect(view.tab.dom.messagesEl.querySelectorAll('.claudian-tool-status.status-error')).toHaveLength(1);
     } finally {
       await view.dispose();
     }
@@ -268,7 +463,7 @@ describe('Pi extension-initiated turns in the chat view', () => {
       await waitFor(() => expect(within(view.tab.dom.messagesEl)
         .getAllByRole('button', { name: 'Task notification' })).toHaveLength(1));
       await waitFor(() => expect(view.tab.executionCoordinator.hasBackgroundWork).toBe(false));
-      await view.tab.session.awaitBackgroundWork();
+      await view.tab.session.runtime.awaitBackgroundWork();
 
       const [prompted, wake] = responseElements(view);
       expect(responseElements(view)).toHaveLength(2);

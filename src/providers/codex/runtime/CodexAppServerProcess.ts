@@ -1,8 +1,7 @@
 import type { Readable, Writable } from 'node:stream';
 
+import type { TargetLaunchSpec } from '@/core/process/execution-target/types';
 import { ManagedStdioProcess } from '@/core/process/ManagedStdioProcess';
-
-import type { CodexLaunchSpec } from './codexLaunchTypes';
 
 const STDERR_BUFFER_LIMIT = 8_192;
 
@@ -13,15 +12,15 @@ export class CodexAppServerProcess {
   private readonly process: ManagedStdioProcess;
 
   constructor(
-    launchSpec: Pick<CodexLaunchSpec, 'command' | 'args' | 'spawnCwd' | 'env'>,
+    launchSpec: Pick<TargetLaunchSpec, 'command' | 'args' | 'spawnCwd' | 'env' | 'windowsVerbatimArguments'>,
   ) {
     this.process = new ManagedStdioProcess({
       args: launchSpec.args,
       command: launchSpec.command,
       cwd: launchSpec.spawnCwd,
       env: launchSpec.env,
+      windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
       stderrBufferLimit: STDERR_BUFFER_LIMIT,
-      stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.process.onClose(({ code, signal }) => {
       for (const callback of [...this.exitCallbacks]) {
@@ -43,11 +42,6 @@ export class CodexAppServerProcess {
   get stdout(): Readable {
     this.#assertStarted();
     return this.process.stdout;
-  }
-
-  get stderr(): Readable {
-    this.#assertStarted();
-    return this.process.stderr;
   }
 
   start(): void {

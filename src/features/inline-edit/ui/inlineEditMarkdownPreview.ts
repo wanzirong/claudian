@@ -1,7 +1,7 @@
 import type { App, Component } from 'obsidian';
 import { MarkdownRenderer } from 'obsidian';
 
-import { processFileLinks } from '@/utils/fileLink';
+import { escapeWikilinkPipesForTables, processFileLinks } from '@/utils/fileLink';
 import { replaceImageEmbedsWithHTML } from '@/utils/imageEmbed';
 import { normalizeLatexMathDelimiters } from '@/utils/markdownMath';
 
@@ -12,14 +12,6 @@ interface RenderInlineEditMarkdownPreviewOptions {
   markdown: string;
   sourcePath: string;
   mediaFolder?: string;
-}
-
-function emptyElement(container: HTMLElement): void {
-  if (typeof container.empty === 'function') {
-    container.empty();
-    return;
-  }
-  container.replaceChildren();
 }
 
 function appendFallback(container: HTMLElement, markdown: string): void {
@@ -34,21 +26,21 @@ export async function renderInlineEditMarkdownPreview({
   sourcePath,
   mediaFolder = '',
 }: RenderInlineEditMarkdownPreviewOptions): Promise<void> {
-  emptyElement(container);
+  container.replaceChildren();
 
   try {
     const normalizedMarkdown = normalizeLatexMathDelimiters(markdown);
-    const processedMarkdown = replaceImageEmbedsWithHTML(normalizedMarkdown, app, {
+    const processedMarkdown = escapeWikilinkPipesForTables(replaceImageEmbedsWithHTML(normalizedMarkdown, app, {
       mediaFolder,
       sourcePath,
-    });
+    }));
     await MarkdownRenderer.render(app, processedMarkdown, container, sourcePath, component);
 
     if (processedMarkdown.includes('[[') && app.metadataCache) {
-      processFileLinks(app, container);
+      processFileLinks(app, container, sourcePath);
     }
   } catch {
-    emptyElement(container);
+    container.replaceChildren();
     appendFallback(container, markdown);
   }
 }

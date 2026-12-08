@@ -1,8 +1,9 @@
 import type { Component, TFile, WorkspaceLeaf } from 'obsidian';
 
 import type { ProviderId, TitleGenerationService } from '@/core/providers/types';
-import type { ChatMessage } from '@/core/types';
+import type { TabId } from '@/features/chat/ChatFeatureHost';
 import type { TabAttention } from '@/features/chat/state/types';
+import type { TabIdentity } from '@/features/chat/tabs/TabIdentity';
 import type { ZenPresentationPort } from '@/features/chat/zen/types';
 
 /**
@@ -19,9 +20,6 @@ export interface TabManagerViewHost extends Component {
 
   /** Gets view-owned elements that should preserve active tab selection context. */
   getSharedSelectionFocusScopeEls?(): HTMLElement[];
-
-  /** Handles /clear and /new when the active layout gives New different semantics. */
-  handleNewConversationCommand?(): Promise<boolean>;
 }
 
 /**
@@ -34,14 +32,11 @@ export interface TabManagerInterface {
 
   /** Gets all tabs. */
   getAllTabs(): ChatTab[];
-  getTabIdentities(): readonly TabProviderCatalogContext[];
+  getTabIdentities(): readonly Readonly<TabIdentity>[];
 
   /** Reports aggregate user-visible work for a runtime tab. */
   isTabWorking(tabId: TabId): boolean;
 }
-
-/** Tab identifier type. */
-export type TabId = string;
 
 /**
  * Runtime tab lifecycle states, independent from conversation binding:
@@ -57,11 +52,9 @@ export type TabHydrationState = 'idle' | 'loading' | 'ready' | 'failed';
 /** Linked content operations a host view forwards to a tab. */
 export interface TabLinkedContentPort {
   selectExplicit(path: string | null): void;
+  reopenAutoDraft(): void;
   handleActiveFileChanged(file: TFile | null, isActiveOwner: boolean): void;
   handleActiveFileMetadataChanged(file: TFile | null): void;
-  handleRenamed(oldPath: string, newPath: string, includeDescendants?: boolean): void;
-  handleDeleted(path: string, includeDescendants?: boolean): void;
-  handleCreated(path: string): void;
 }
 
 /** Composer operations a host view drives without reaching into the composer's DOM or controls. */
@@ -81,6 +74,8 @@ export interface TabComposerPort {
   setHiddenCommands(commands: ReadonlySet<string>): void;
   /** Invalidates session mentions after the conversation list changes. */
   invalidateSessionMentions(): void;
+  /** Re-reads the project chip after membership, the project records, or the draft seed change. */
+  refreshProject(): void;
 }
 
 /** Restores a transcript moved by `TabPlacementPort.placeTranscript`. */
@@ -90,8 +85,8 @@ export interface TabTranscriptPlacement {
 }
 
 /**
- * Moves a tab's existing composer, transcript, and collapsed side-chat chip between host
- * slots. The host view remains the placement authority; nothing is rebuilt or cloned.
+ * Moves a tab's existing composer, transcript, chip row (collapsed side-chat chip and background
+ * tasks pill), and background tasks panel between host slots. The host view remains the placement authority; nothing is rebuilt or cloned.
  */
 export interface TabPlacementPort {
   /** Moves the composer into `slotEl`, restoring focus when the composer already held it. */
@@ -101,7 +96,14 @@ export interface TabPlacementPort {
   restoreComposer(): void;
   /** Moves the transcript into `hostEl`, leaving an anchor that the returned handle restores. */
   placeTranscript(hostEl: HTMLElement): TabTranscriptPlacement;
-  setSideChatChipHost(hostEl: HTMLElement | null): void;
+  /** Lends the chip row; null keeps the chips on top of the tab's composer. */
+  setChipHost(hostEl: HTMLElement | null): void;
+  /** Lends the full-width slot above the chip row; null opens the panel right above its pill. */
+  setBackgroundTasksPanelHost(hostEl: HTMLElement | null): void;
+  /** Whether the layout shows the background tasks pill and panel; zen does not. */
+  setBackgroundTasksPresented(presented: boolean): void;
+  /** Lends the view element that a full-height lower surface takes over; null outside the view footer. */
+  setFullHeightHost(hostEl: HTMLElement | null): void;
 }
 
 /**
@@ -122,11 +124,11 @@ export interface ChatTab {
    * Used to derive provider on first send. Null after binding.
    */
   readonly draftModel: string | null;
-  /** Authoritative identity, activity, and runtime owner for the tab. */
-  readonly session: { readonly hasActiveTurn: boolean };
+  /** The user's custom name for the tab, absent when it shows its conversation title. */
+  readonly label?: string;
   readonly hydrationState: TabHydrationState;
   /** Presentation reads; mutation stays with the tab's controllers. */
-  readonly state: { readonly attention: TabAttention; readonly isStreaming: boolean; readonly messages: readonly ChatMessage[] };
+  readonly state: { readonly isStreaming: boolean };
   readonly services: { readonly titleGenerationService: TitleGenerationService };
   readonly composer: TabComposerPort;
   readonly linkedContent: TabLinkedContentPort;
@@ -134,14 +136,7 @@ export interface ChatTab {
   readonly zenPresentation: ZenPresentationPort;
   /** Re-renders model, mode, effort, permission, service-tier, and context-usage controls. */
   refreshProviderControls(): void;
-  refreshMessageTimestamps(): void;
 }
-
-/** Stable session projection available while a tab runtime is being assembled. */
-export type TabProviderCatalogContext = Readonly<Pick<
-  ChatTab,
-  'id' | 'conversationId' | 'providerId' | 'lifecycleState' | 'draftModel'
->>;
 
 /**
  * Tab bar item representation for rendering.
@@ -151,6 +146,8 @@ export interface TabBarItem {
   /** 1-based index for display. */
   index: number;
   title: string;
+  /** The user's custom name for the tab, shown instead of the title when set. */
+  label?: string;
   isActive: boolean;
   /** True while any foreground, continuation, provider-background, or async-subagent work remains. */
   isWorking: boolean;

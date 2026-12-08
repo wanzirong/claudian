@@ -43,3 +43,15 @@ export function isVersionedRuntimeInputFingerprint(value: unknown): boolean {
   return typeof value === 'string'
     && new RegExp(`^${FINGERPRINT_PREFIX}[0-9a-f]{64}$`).test(value);
 }
+
+/** Fingerprint of the whole configured environment plus launch inputs (CLI path, execution target). */
+export function createEnvironmentRuntimeInputFingerprint(
+  environmentText: string,
+  additionalInputs?: Readonly<Record<string, string | undefined>>,
+): string {
+  return createRuntimeInputFingerprint({
+    additionalInputs,
+    environmentKeys: Object.keys(parseEnvironmentVariables(environmentText || '')),
+    environmentText,
+  });
+}

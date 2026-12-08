@@ -1,4 +1,4 @@
-import { parseWikilinks } from '@/utils/fileLink';
+import { escapeWikilinkPipesForTables, parseWikilinks } from '@/utils/fileLink';
 
 describe('parseWikilinks', () => {
   describe('basic wikilinks', () => {
@@ -37,10 +37,19 @@ describe('parseWikilinks', () => {
       expect(matches[0].fullMatch).toBe('[[note.md|My Note]]');
     });
 
-    it('extracts display text correctly', () => {
-      const fullMatch = '[[note.md|My Display Text]]';
-      const displayText = parseWikilinks(fullMatch)[0].displayText;
-      expect(displayText).toBe('My Display Text');
+    it.each([
+      ['[[note.md|My Display Text]]', 'note.md', 'My Display Text'],
+      ['[[note.md|Left | Right]]', 'note.md', 'Left | Right'],
+      ['[[note.md#section|Left | Right]]', 'note.md#section', 'Left | Right'],
+      ['[[note.md|Trailing |]]', 'note.md', 'Trailing |'],
+    ])('extracts complete display text from %s', (fullMatch, linkTarget, displayText) => {
+      expect(parseWikilinks(`See ${fullMatch} here`)).toEqual([{
+        index: 4,
+        fullMatch,
+        linkPath: 'note.md',
+        linkTarget,
+        displayText,
+      }]);
     });
   });
 
@@ -193,5 +202,35 @@ describe('parseWikilinks', () => {
     it('drops display text while preserving anchors', () => {
       expect(parseWikilinks('[[note#section|Alias]]')[0].linkTarget).toBe('note#section');
     });
+  });
+});
+
+describe('escapeWikilinkPipesForTables', () => {
+  const table = (row: string) => `| Note | Desc |\n| --- | :-: |\n${row}\n`;
+
+  it.each([
+    ['body cell', table('| [[Ref/Dot.md|Dot]] | x |'), table('| [[Ref/Dot.md\\|Dot]] | x |')],
+    ['header cell', '| [[a|A]] | B |\n|---|---|\n| 1 | 2 |', '| [[a\\|A]] | B |\n|---|---|\n| 1 | 2 |'],
+    ['several links and a subpath', table('| [[a#h|A]], [[b|B]] | x |'), table('| [[a#h\\|A]], [[b\\|B]] | x |')],
+    ['non-image embed', table('| ![[note|alias]] | x |'), table('| ![[note\\|alias]] | x |')],
+    ['already escaped pipe', table('| [[a\\|A]] | x |'), table('| [[a\\|A]] | x |')],
+    ['blockquoted table', '> | [[a|A]] | B |\n> | - | - |', '> | [[a\\|A]] | B |\n> | - | - |'],
+    ['prose beside a table, alias pipe only', `${table('| x | y |')}\n[[a|b|c]] [[d\\|e|f]]`, `${table('| x | y |')}\n[[a\\|b|c]] [[d\\|e|f]]`],
+    [
+      'missing-image fallback',
+      table('| <span class="claudian-embedded-image-fallback">![[gone.png|100]]</span> | x |'),
+      table('| <span class="claudian-embedded-image-fallback">![[gone.png\\|100]]</span> | x |'),
+    ],
+  ])('escapes wikilink pipes in a message with a table: %s', (_name, markdown, expected) => {
+    expect(escapeWikilinkPipesForTables(markdown)).toBe(expected);
+  });
+
+  it.each([
+    ['inline code', table('| `[[a|A]]` | x |')],
+    ['fenced code', `${table('| x | y |')}\n\`\`\`\n[[a|A]]\n\`\`\`\n`],
+    ['math', `${table('| x | y |')}\n$[[a|A]]$\n`],
+    ['no table', 'See [[a|A]] and a | pipe.\n\n---\n'],
+  ])('leaves %s unchanged', (_name, markdown) => {
+    expect(escapeWikilinkPipesForTables(markdown)).toBe(markdown);
   });
 });

@@ -1,67 +1,128 @@
 import { randomUUID } from 'node:crypto';
 
 import { parseCompactCommand } from '@/core/commands/compactCommand';
-import { PendingInteractionLedger } from '@/core/execution';
-import { resolveTitleGenerationLocale } from '@/core/prompt/titleGeneration';
-import type { ACPPromptRequest, ACPSessionConfigOption } from '@/providers/acp';
+import { PendingInteractionLedger, type ProviderApprovalChoice, type ProviderBackgroundTask, resolveApprovalChoice } from '@/core/execution';
+import type { ExecutionTarget } from '@/core/process/execution-target/types';
+import type { SessionToolInvocation } from '@/core/session-tools/invokeSessionTool';
+import { isSessionTool } from '@/core/tools/toolNames';
+import type { TurnStats } from '@/core/types';
+import { t } from '@/i18n/i18n';
 import { filterMarkdownTextTokens } from '@/utils/markdownTextTokens';
 
 import { forkOpencodeHTTPSession } from '../history/OpencodeSessionFork';
+import { type OpencodeTurnSelector, readOpencodeTurnStats } from '../history/OpencodeTurnStats';
 import { isRecord, OpencodeHTTPError, type OpencodeHTTPEvent, pollOpencodeUntil } from '../http/OpencodeHTTPClient';
 import { projectOpencodeFormQuestions } from '../http/OpencodeHTTPForms';
+import { loadOpencodeNativeModels, type OpencodeNativeModel } from '../http/OpencodeNativeModelCatalog';
 import type { OpencodeServerLease, OpencodeServerService } from '../http/OpencodeServerService';
 import { OpencodeShellOutput } from '../http/OpencodeShellOutput';
+import { formatOpencodeShellReport, readOpencodeSubagentReport } from '../normalization/opencodeSyntheticReports';
 import { normalizeOpencodeToolInput, normalizeOpencodeToolName, normalizeOpencodeToolResult, normalizeOpencodeToolResultDetails } from '../normalization/opencodeToolNormalization';
-import type { OpencodeTextRange } from '../runtime/buildOpencodePrompt';
-import { AUX_AGENT_IDS, buildOpencodeSystemPrompt, getSystemPromptSettings, OPENCODE_BUILD_AGENT_ID } from '../runtime/OpencodeExecutionAgents';
+import type { OpencodePrompt } from '../runtime/buildOpencodePrompt';
+import { resolveOpencodeSessionLaunch } from '../runtime/OpencodeBindingDatabase';
+import { AUX_AGENT_IDS, OPENCODE_BUILD_AGENT_ID } from '../runtime/OpencodeExecutionAgents';
+import { opencodeTaskResultInterpreter } from '../runtime/OpencodeTaskResultInterpreter';
+import { classifyOpencodeLaunch, OpencodeChildLedger } from '../subagents/OpencodeChildLedger';
+import { OpencodeBackgroundJobs } from './OpencodeBackgroundJobs';
 import {
   type OpencodeKernelConnectOptions,
   type OpencodeNativeOutput,
   type OpencodeNativeSessionInfo,
+  type OpencodePromptResult,
+  type OpencodePromptRun,
   type OpencodeSessionKernel,
   type OpencodeSessionKernelOptions,
   OpencodeSessionMissingError,
 } from './OpencodeSessionContract';
 import type { OpencodeSessionPersistence } from './OpencodeSessionPersistence';
 
-type PendingPrompt = { resolve: (value: { stopReason: 'end_turn' | 'cancelled'; userMessageId?: string }) => void; reject: (error: Error) => void; kind: 'prompt' | 'command' | 'compact'; error?: Error; userMessageId?: string; inputId?: string; announced: boolean; started: boolean; steerable: boolean; idle: boolean };
+/**
+ * `run` is the prompt's native execution: not yet started, running, or idle while inputs it admitted
+ * wait in the inbox to run it again. Admission (`steerable`) varies independently, since events can
+ * overtake the admission response, and `announced` is a once-only fact of the user boundary.
+ */
+type PendingPrompt = { sessionTools?: SessionToolInvocation; autoApprove: boolean; toolController: AbortController; resolve: (value: { stopReason: 'end_turn' | 'cancelled'; userMessageId?: string }) => void; reject: (error: Error) => void; kind: 'prompt' | 'command' | 'compact'; error?: Error; userMessageId?: string; inputId?: string; announced: boolean; steerable: boolean; run: 'waiting' | 'running' | 'idle' };
 /** Admitted inputs stay owned until native delivery or recall, including compaction controls. */
 type PendingInboxInput = { admission: Promise<InboxAdmission>; recall: Promise<void> | null } & (
   | { kind: 'steer'; text: string; resolve: (delivered: boolean) => void; reject: (error: Error) => void }
   | { kind: 'compact' }
 );
 type InboxAdmission = 'admitted' | 'refused' | 'unknown';
-interface NativeModel { providerID: string; id: string; variant?: string }
-interface NativeChild { outputSessionId: string; toolCallId: string; turnId: string; interactionTurnId: string; background: boolean; text: Map<string, string>; progress: { startedAt: number; toolUses: number; totalTokens: number; lastToolName?: string } }
+interface NativeModelSelection { providerID: string; id: string; variant?: string }
+/**
+ * A child session's runtime while it works: its tool and approval policy, interactions and progress.
+ * Its spawns' lifecycle belongs to the child's ledger; the runtime retires when the child's run ends
+ * with no background spawn waiting, or when a terminal report settles the last one.
+ */
+/** `cardId`: the root session's card that shows the child, its own spawn card or its outermost ancestor's. */
+interface NativeChild { sessionTools?: SessionToolInvocation; autoApprove: boolean; toolController: AbortController; outputSessionId: string; toolCallId: string; cardId: string; turnId: string; interactionTurnId: string; progress: { startedAt: number; toolUses: number; totalTokens: number; lastToolName?: string } }
 interface NativeTool { name: string; input: Record<string, unknown>; sessionId: string; output: string | null; shell?: OpencodeShellOutput }
 
-/** V2 uses native HTTP events and interactions; ACP is only the v1 wire protocol. */
+interface NativeLaunch { target: ExecutionTarget; cliPath: string; environment: NodeJS.ProcessEnv }
+/**
+ * The native server connection. Disposal keeps a lease it finds so it can release it last; a lease
+ * acquired after disposal began is released by the connection attempt that acquired it.
+ */
+type KernelConnection =
+  | { readonly phase: 'new' }
+  | { readonly phase: 'acquiring'; readonly launch: NativeLaunch }
+  | { readonly phase: 'connected'; readonly launch: NativeLaunch; readonly client: OpencodeServerLease }
+  | { readonly phase: 'disposed'; readonly client: OpencodeServerLease | null };
+
+/** One execution's native HTTP session: its server lease, events, interactions and inbox. */
 export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
-  private client: OpencodeServerLease | null = null;
-  private disposed = false;
-  private autoApprove = false;
+  private connection: KernelConnection = { phase: 'new' };
   private readonly controller = new AbortController();
+  /** OpenCode's automatic replies run outside any requested run; their approvals follow the latest run's mode. */
+  private latestRunAutoApprove = false;
   private sessionId: string | null = null;
   private databasePath: string | null = null;
-  private model: NativeModel | null = null;
-  private models: Array<Record<string, unknown> & { providerID: string; id: string; name: string }> = [];
+  private model: NativeModelSelection | null = null;
+  private models: OpencodeNativeModel[] = [];
   private profile: OpencodeKernelConnectOptions['profile'] = 'managed';
   private readonly text = new Map<string, string>();
   private readonly children = new Map<string, NativeChild>();
+  /** Spawn settlement per child session, kept after its runtime retires so later spawns and reports reach it. */
+  private readonly ledgers = new Map<string, OpencodeChildLedger>();
+  /** Child session of each spawn by its ledger key, for a failed spawn whose result names none. */
+  private readonly spawnChildren = new Map<string, string>();
+  /** Prompt texts enqueued in a tracked child until delivered or cancelled, keyed by inbox id. */
+  private readonly enqueuedPrompts = new Map<string, string>();
   private readonly tools = new Map<string, NativeTool>();
   private readonly previewStops = new Map<string, 'cancelled' | 'ended'>();
   private readonly globalForms = new Map<string, { settled: boolean }>();
   private readonly interactions: PendingInteractionLedger;
   private pending: PendingPrompt | null = null;
   private readonly inboxInputs = new Map<string, PendingInboxInput>();
+  /** Background-shell reports waiting in the native inbox, keyed by inbox id, until they open a reply. */
+  private readonly shellReports = new Map<string, string>();
   private cancellation: Promise<unknown> | null = null;
   private steerOrder: Promise<void> = Promise.resolve();
   private readonly idleWaiters = new Set<() => void>();
 
   private agents: Record<string, string> = {};
-  constructor(private readonly options: OpencodeSessionKernelOptions, private readonly cliPath: string, private readonly environment: NodeJS.ProcessEnv, private readonly serverService: OpencodeServerService, private readonly persistence: OpencodeSessionPersistence) {
+  private connecting: Promise<void> | null = null;
+  private readonly backgroundJobs = new OpencodeBackgroundJobs({
+    client: () => this.client,
+    rootSessionId: () => this.sessionId,
+    spawnCardId: childSessionId => this.children.get(childSessionId)?.cardId,
+    changed: () => this.options.onBackgroundTasksChanged?.(),
+  });
+  constructor(private readonly options: OpencodeSessionKernelOptions, private readonly serverService: OpencodeServerService, private readonly persistence: OpencodeSessionPersistence) {
     this.interactions = new PendingInteractionLedger(options.config.interactionPort);
   }
+
+  private get disposed(): boolean { return this.connection.phase === 'disposed'; }
+  private get client(): OpencodeServerLease | null {
+    return this.connection.phase === 'connected' || this.connection.phase === 'disposed' ? this.connection.client : null;
+  }
+  private get launch(): NativeLaunch | null {
+    return this.connection.phase === 'acquiring' || this.connection.phase === 'connected' ? this.connection.launch : null;
+  }
+
+  get backgroundTasks(): readonly ProviderBackgroundTask[] { return this.backgroundJobs.tasks; }
+
+  stopBackgroundTask(taskId: string): Promise<void> { return this.backgroundJobs.stop(taskId); }
 
   get hasNativeWork(): boolean {
     return !this.disposed && (!!this.pending || this.children.size > 0 || this.interactions.size > 0
@@ -81,30 +142,46 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     this.options.onNativeWorkChanged?.();
   }
 
-  async connect(options: OpencodeKernelConnectOptions): Promise<void> {
+  /** Idempotent: every caller shares the first connection attempt. */
+  connect(options: OpencodeKernelConnectOptions): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error('OpenCode session is disposed'));
+    return this.connecting ??= this.connectInternal(options);
+  }
+
+  private async connectInternal(options: OpencodeKernelConnectOptions): Promise<void> {
     this.profile = options.profile;
-    this.client = await this.serverService.acquire(this.cliPath, this.options.config.vaultWorkingDirectory, this.environment, this.controller.signal);
-    if (this.disposed) await this.client.dispose();
-    this.controller.signal.throwIfAborted();
-    this.client.onRetired(() => this.options.onRetired?.());
-    this.client.onSuperseded(() => this.options.onSuperseded?.());
-    this.databasePath = this.client.databasePath;
-    await this.client.subscribe(event => this.handleEvent(event), error => this.fail(error), () => !this.disposed && !!this.sessionId && !!this.options.openNativeInteraction);
-    this.agents = await this.client.registerAgents(
-      [options.profile === 'managed' ? OPENCODE_BUILD_AGENT_ID : AUX_AGENT_IDS[options.profile]],
-      this.resolveSystemPrompt(options),
+    const { launch, database } = await resolveOpencodeSessionLaunch(
+      this.options.host, this.serverService, this.options.config.workingDirectory, this.options.databasePath,
     );
-    const client = this.client;
-    await client.waitForActivation(this.controller.signal);
+    if (this.disposed) throw new Error('OpenCode session is disposed');
+    if (!database.accessible && database.recorded) {
+      const refusal = new Error(`OpenCode database ${database.recorded} is not accessible with the current settings.`);
+      if (options.resumeSessionId) throw new OpencodeSessionMissingError(options.resumeSessionId, refusal);
+      if (this.options.forkSource) throw refusal;
+    }
+
+    if (!this.disposed) this.connection = { phase: 'acquiring', launch };
+    const client = await this.serverService.acquire(launch.cliPath, this.options.config.workingDirectory, launch.environment, this.controller.signal, launch.target);
+    if (this.disposed) await client.dispose();
+    else this.connection = { phase: 'connected', launch, client };
+    this.controller.signal.throwIfAborted();
+    client.onRetired(() => this.options.onRetired?.());
+    client.onSuperseded(() => this.options.onSuperseded?.());
+    this.databasePath = client.databasePath;
+    await client.subscribe(event => this.handleEvent(event), error => this.fail(error), () => !this.disposed && !!this.sessionId && !!this.options.openNativeInteraction, id => this.resolveSessionTools(id));
+    this.agents = await client.registerAgents(
+      [options.profile === 'managed' ? OPENCODE_BUILD_AGENT_ID : AUX_AGENT_IDS[options.profile]],
+      options.systemPrompt,
+    );
+    // Execution requires a usable startup snapshot; metadata pickers may show an empty one immediately.
     this.models = await pollOpencodeUntil(
-      async () => (await client.request<{ data: Array<Record<string, unknown>> }>('/api/model')).data.flatMap(model => model.enabled === true && typeof model.providerID === 'string' && typeof model.id === 'string'
-        ? [{ ...model, providerID: model.providerID, id: model.id, name: typeof model.name === 'string' ? model.name : model.id }]
-        : []),
-      models => models.length > 0, 5000, this.controller.signal,
+      () => loadOpencodeNativeModels(this.requireClient(), this.controller.signal),
+      models => models.length > 0, 5_000, this.controller.signal,
     );
   }
 
   async openSession(resumeSessionId?: string): Promise<OpencodeNativeSessionInfo> {
+    const launch = this.requireLaunch();
     let sessionId: string;
     try {
       sessionId = await this.persistence.openSession(async () => {
@@ -112,47 +189,47 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
         const fork = !resumeSessionId ? this.options.forkSource : undefined;
         if (fork) return forkOpencodeHTTPSession(client, fork.sessionId, fork.resumeAt);
         const { data } = await client.request<{ data: Record<string, unknown> }>(resumeSessionId ? `/api/session/${encodeURIComponent(resumeSessionId)}` : '/api/session',
-          resumeSessionId ? {} : { method: 'POST', body: { location: { directory: this.options.config.vaultWorkingDirectory }, agent: this.agents[this.profile === 'managed' ? OPENCODE_BUILD_AGENT_ID : AUX_AGENT_IDS[this.profile]] } });
+          resumeSessionId ? {} : { method: 'POST', body: { location: { directory: client.workingDirectory }, agent: this.agents[this.profile === 'managed' ? OPENCODE_BUILD_AGENT_ID : AUX_AGENT_IDS[this.profile]] } });
         if (typeof data.id !== 'string' || (resumeSessionId && data.id !== resumeSessionId)) throw new Error('Invalid OpenCode session response.');
         return data.id;
       }, () => this.client?.isReusable()
         ? Promise.resolve(this.client.retain())
-        : this.serverService.acquireCleanup(this.cliPath, this.options.config.vaultWorkingDirectory, this.environment));
+        : this.serverService.acquireCleanup(launch.cliPath, this.options.config.workingDirectory, launch.environment, launch.target));
     } catch (error) {
       if (resumeSessionId && error instanceof OpencodeHTTPError && error.status === 404) throw new OpencodeSessionMissingError(resumeSessionId, error);
       throw error;
     }
     this.sessionId = sessionId;
+    // Jobs an earlier run left running are listed now; later changes are announced.
+    this.backgroundJobs.schedule();
     await this.requireClient().refreshGlobalForms();
-    return { sessionId, nativeVersion: 2, databasePath: this.databasePath, models: { currentModelId: '', availableModels: this.models.map(model => ({ modelId: `${model.providerID}/${model.id}`, name: `${model.providerID}/${model.name}` })) } };
+    return { sessionId, databasePath: this.databasePath, models: this.models };
   }
 
-  async setConfigOption(request: Record<string, unknown>): Promise<{ configOptions?: ACPSessionConfigOption[] }> {
-    const route = `/api/session/${encodeURIComponent(String(request.sessionId))}`;
-    const value = String(request.value);
-    if (request.configId === 'mode') {
-      await this.requireClient().request(`${route}/agent`, { method: 'POST', body: { agent: this.agents[value] ?? value } });
-    } else if (request.configId === 'model') {
-      const slash = value.indexOf('/');
-      if (slash < 1) throw new Error('Invalid OpenCode model selection.');
-      this.model = { providerID: value.slice(0, slash), id: value.slice(slash + 1) };
-      await this.requireClient().request(`${route}/model`, { method: 'POST', body: { model: this.model } });
-    } else if (request.configId === 'effort' && this.model) {
-      this.model = { providerID: this.model.providerID, id: this.model.id, ...(value === 'default' ? {} : { variant: value }) };
-      await this.requireClient().request(`${route}/model`, { method: 'POST', body: { model: this.model } });
-    }
-    const selected = this.models.find(model => model.id === this.model?.id && model.providerID === this.model?.providerID);
-    const variants = Array.isArray(selected?.variants) ? selected.variants.filter(isRecord).flatMap(variant => typeof variant.id === 'string' ? [variant.id] : []) : [];
-    return { configOptions: [{ id: 'effort', category: 'thought_level', name: 'Effort', type: 'select', currentValue: this.model?.variant ?? 'default', options: [...new Set([...variants, 'default'])].map(value => ({ value, name: value })) }] };
+  private resolveSessionTools(nativeId: string): SessionToolInvocation | undefined {
+    if (this.disposed || this.previewStops.has(nativeId)) return undefined;
+    const invocation = nativeId === this.sessionId ? this.pending?.sessionTools : this.children.get(nativeId)?.sessionTools;
+    return invocation;
   }
 
-  setAutoApprove(enabled: boolean): void {
-    this.autoApprove = this.profile === 'managed' && enabled;
+  async setAgent(sessionId: string, agent: string): Promise<void> {
+    await this.requireClient().request(`/api/session/${encodeURIComponent(sessionId)}/agent`, { method: 'POST', body: { agent: this.agents[agent] ?? agent } });
   }
 
-  async prompt(request: ACPPromptRequest, userText?: OpencodeTextRange | null): Promise<{ stopReason: 'end_turn' | 'cancelled'; userMessageId?: string }> {
+  async setModel(sessionId: string, rawModelId: string, variant?: string): Promise<void> {
+    const slash = rawModelId.indexOf('/');
+    if (slash < 1) throw new Error('Invalid OpenCode model selection.');
+    this.model = { providerID: rawModelId.slice(0, slash), id: rawModelId.slice(slash + 1), ...(variant ? { variant } : {}) };
+    await this.requireClient().request(`/api/session/${encodeURIComponent(sessionId)}/model`, { method: 'POST', body: { model: this.model } });
+  }
+
+  readTurnStats(sessionId: string, turn: OpencodeTurnSelector): Promise<TurnStats | undefined> {
+    return readOpencodeTurnStats(this.requireClient(), sessionId, turn);
+  }
+
+  async prompt(sessionId: string, input: OpencodePrompt, run?: OpencodePromptRun): Promise<OpencodePromptResult> {
     if (this.pending) throw new Error('OpenCode already has an active request.');
-    const { text, files } = toNativeInput(request);
+    const { text, files, userText } = input;
     const compact = parseCompactCommand(text);
     if (compact?.instructions) throw new Error('/compact does not accept arguments');
     const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(text);
@@ -164,17 +241,22 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     const command = match && catalog?.data.some(command => command.name === match[1]) ? match : null;
     const skill = !command && skills.length ? skills : null;
     const kind = compact ? 'compact' : command ? 'command' : 'prompt';
-    const previousMessage = command ? await this.latestMessage(request.sessionId) : undefined;
+    const previousMessage = command ? await this.latestMessage(sessionId) : undefined;
     let resolve!: PendingPrompt['resolve'];
     let reject!: PendingPrompt['reject'];
     const completion = new Promise<{ stopReason: 'end_turn' | 'cancelled'; userMessageId?: string }>((yes, no) => { resolve = yes; reject = no; });
-    const pending: PendingPrompt = { resolve, reject, kind, ...(kind !== 'command' ? { inputId: nativeMessageId() } : {}), announced: false, started: false, steerable: false, idle: false };
+    const toolController = new AbortController();
+    const sessionTools = run ? { toolPolicy: run.toolPolicy, port: this.options.config.sessionTools, signal: AbortSignal.any([run.signal, toolController.signal, this.controller.signal]) } : undefined;
+    // The approval policy is captured at admission: a later send never answers this run's requests.
+    const autoApprove = this.profile === 'managed' && run?.autoApprove === true;
+    if (run) this.latestRunAutoApprove = autoApprove;
+    const pending: PendingPrompt = { sessionTools, autoApprove, toolController, resolve, reject, kind, ...(kind !== 'command' ? { inputId: nativeMessageId() } : {}), announced: false, steerable: false, run: 'waiting' };
     this.pending = pending;
-    this.previewStops.delete(request.sessionId);
+    this.previewStops.delete(sessionId);
     // A native error may arrive before the admission request resolves.
     void completion.catch(() => undefined);
     try {
-      const admission = this.requireClient().request<{ data?: { id?: string } }>(`/api/session/${encodeURIComponent(request.sessionId)}/${kind}`, {
+      const admission = this.requireClient().request<{ data?: { id?: string } }>(`/api/session/${encodeURIComponent(sessionId)}/${kind}`, {
         method: 'POST', ...(command ? { timeoutMs: 0 } : {}), body: compact ? { id: pending.inputId } : { ...(command ? { name: command[1] } : { id: pending.inputId }), text: command ? command[2] ?? '' : text, ...(files.length ? { files } : {}), ...(skill ? { skills: skill } : {}) },
       });
       if (compact) this.inboxInputs.set(pending.inputId!, {
@@ -191,13 +273,13 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
       if (kind === 'prompt' && this.pending === pending) pending.steerable = true;
       // A command can complete without starting an agent loop (for example a status command).
       if (command) {
-        void this.requireClient().request(`/api/experimental/session/${encodeURIComponent(request.sessionId)}/wait`, { method: 'POST', timeoutMs: 0 })
+        void this.requireClient().request(`/api/experimental/session/${encodeURIComponent(sessionId)}/wait`, { method: 'POST', timeoutMs: 0 })
           .then(async () => {
-            if (this.pending !== pending || pending.started) return;
+            if (this.pending !== pending || pending.run !== 'waiting') return;
             // Idle HTTP responses can overtake SSE. A new assistant/idle message
             // means execution occurred: its terminal event must close the turn.
-            const latest = await this.latestMessage(request.sessionId);
-            if (this.pending !== pending || pending.started) return;
+            const latest = await this.latestMessage(sessionId);
+            if (this.pending !== pending || pending.run !== 'waiting') return;
             if (latest?.id !== previousMessage?.id && ['assistant', 'idle', 'compaction'].includes(String(latest?.type))) return;
             this.finish();
           }).catch(error => { if (this.pending === pending) this.fail(error); });
@@ -212,10 +294,10 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
    * steer is still recallable, and one left behind an interrupt would
    * otherwise leak into the next prompt.
    */
-  async steer(request: ACPPromptRequest, userText?: OpencodeTextRange | null): Promise<boolean> {
+  async steer(sessionId: string, input: OpencodePrompt): Promise<boolean> {
     const pending = this.pending;
-    if (!pending?.steerable || pending.idle || this.cancellation || this.disposed || request.sessionId !== this.sessionId) return false;
-    const { text, files } = toNativeInput(request);
+    if (!pending?.steerable || pending.run === 'idle' || this.cancellation || this.disposed || sessionId !== this.sessionId) return false;
+    const { text, files, userText } = input;
     // Steers reach the native inbox in submission order, whatever their mention lookup costs.
     const previous = this.steerOrder;
     let release!: () => void;
@@ -227,9 +309,9 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     try {
       const skills = await this.resolveSkillMentions(text, userText);
       await previous;
-      if (this.pending !== pending || pending.idle || this.cancellation || this.disposed) return false;
+      if (this.pending !== pending || this.pending.run === 'idle' || this.cancellation || this.disposed) return false;
       // Register before admission: delivery can be announced before the HTTP response.
-      admission = this.requireClient().request(`/api/session/${encodeURIComponent(request.sessionId)}/prompt`, {
+      admission = this.requireClient().request(`/api/session/${encodeURIComponent(sessionId)}/prompt`, {
         method: 'POST', body: { id, text, ...(files.length ? { files } : {}), ...(skills.length ? { skills } : {}), delivery: 'steer' },
       }).then<InboxAdmission, InboxAdmission>(
         () => 'admitted',
@@ -245,7 +327,7 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
   }
 
   /** OpenCode attaches skills only from explicit mentions; it does not parse prompt text. */
-  private async resolveSkillMentions(text: string, userText?: OpencodeTextRange | null): Promise<NativeSkillMention[]> {
+  private async resolveSkillMentions(text: string, userText: OpencodePrompt['userText']): Promise<NativeSkillMention[]> {
     const typed = userText ? text.slice(userText.start, userText.end) : '';
     if (!typed.includes('/')) return [];
     const catalog = await this.requireClient().request<{ data: Array<{ id: string }> }>('/api/skill')
@@ -264,6 +346,10 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
   }
 
   cancel(sessionId: string): void {
+    // Nothing native can run before connection or after disposal.
+    if (!this.client || this.disposed) return;
+    if (sessionId === this.sessionId) this.pending?.toolController.abort();
+    else this.children.get(sessionId)?.toolController.abort();
     this.previewStops.set(sessionId, 'cancelled');
     for (const tool of this.tools.values()) {
       if (tool.sessionId === sessionId) {
@@ -277,13 +363,15 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
-    const interruptions = this.client?.isReusable()
+    const client = this.client;
+    const interruptions = client?.isReusable()
       ? [...new Set([...(this.sessionId ? [this.sessionId] : []), ...this.children.keys()])]
-        .map(id => this.client!.request(`/api/session/${encodeURIComponent(id)}/interrupt?resume=false`, { method: 'POST' }).catch(() => undefined))
+        .map(id => client.request(`/api/session/${encodeURIComponent(id)}/interrupt?resume=false`, { method: 'POST' }).catch(() => undefined))
       : [];
     // Interrupts leave undelivered inputs queued in the persistent native inbox.
-    const recalls = this.client?.isReusable() ? this.recallInboxInputs() : undefined;
-    this.disposed = true;
+    const recalls = client?.isReusable() ? this.recallInboxInputs() : undefined;
+    this.connection = { phase: 'disposed', client };
+    this.backgroundJobs.reset();
     this.workChanged();
     this.stopTools();
     this.previewStops.clear();
@@ -294,12 +382,15 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     await Promise.all([this.cancellation, ...interruptions, recalls]);
     for (const id of [...this.inboxInputs.keys()]) this.settleInboxInput(id, new Error('OpenCode session disposed before the steer was delivered.'));
     await this.persistence.settle();
-    await this.client?.dispose();
+    await client?.dispose();
+    // A connection still in flight releases its own lease once it observes disposal.
+    await this.connecting?.catch(() => undefined);
   }
 
   private handleEvent(event: OpencodeHTTPEvent): void {
     if (this.disposed) return;
     const data = event.data;
+    this.backgroundJobs.observe(event.type);
     const form = isRecord(data.form) ? data.form : undefined;
     const nativeSessionId = String(form?.sessionID ?? data.sessionID);
     const child = this.children.get(nativeSessionId);
@@ -316,6 +407,10 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
       void this.interactWithGlobalForm(form).catch(error => this.fail(error));
       return;
     }
+    // A report settles the child it names, wherever it lands: OpenCode 2.2 delivers a grandchild's
+    // report to a child it may already have reported done.
+    if (event.type === 'session.inbox.enqueued') this.settleReportedChild(data.item);
+    this.recordChildEntry(event.type, nativeSessionId, data);
     if (nativeSessionId !== this.sessionId && !child) return;
     if (event.type === 'session.execution.started' && this.previewStops.get(nativeSessionId) === 'ended') {
       this.previewStops.delete(nativeSessionId);
@@ -331,22 +426,13 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
       && (assistantMessageId === undefined || ordinal === undefined)) return;
     if (event.type.startsWith('session.tool.') && (assistantMessageId === undefined || itemId === undefined)) return;
     if (child) {
-      if (event.type === 'session.text.ended') child.text.set(`${assistantMessageId}:${ordinal}`, String(data.text));
       if (event.type === 'session.step.ended') {
         child.progress.totalTokens += countTokens(data.tokens);
         this.emitChildProgress(child);
       }
-      if (event.type.startsWith('session.execution.') && event.type !== 'session.execution.started') {
-        if (child.background) this.options.onNativeTaskCompleted?.({
-          type: 'async_subagent_completed', originatingTurnId: child.turnId, subagentId: nativeSessionId,
-          status: event.type === 'session.execution.succeeded' ? 'completed' : 'error',
-          result: [...child.text.values()].join('\n') || (data.error ? errorText(data.error) : undefined),
-          providerSessionId: this.sessionId ?? undefined,
-        });
-        this.children.delete(nativeSessionId);
-        this.previewStops.delete(nativeSessionId);
-        this.workChanged();
-      }
+      // A foreground child ends with its run; a background child ends with its idle report.
+      const ended = event.type.startsWith('session.execution.') && event.type !== 'session.execution.started';
+      if (ended && !this.ledgers.get(nativeSessionId)?.hasBackground) this.retireChild(nativeSessionId, child);
       if (!event.type.startsWith('session.tool.') && event.type !== 'permission.asked' && event.type !== 'form.created') return;
     }
     const key = `${nativeSessionId}:${assistantMessageId}:${itemId}`;
@@ -355,16 +441,31 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
       : { toolCallId: String(data.id), toolScope: { kind: 'main' as const } };
     switch (event.type) {
       case 'session.execution.started':
-        if (this.pending) { this.pending.started = true; this.pending.idle = false; }
+        if (this.pending) this.pending.run = 'running';
         this.options.onNativeTurn?.('started', undefined, !!this.pending);
         this.announcePrompt();
         break;
       case 'session.execution.succeeded':
-        if (this.pending && this.inboxInputs.size > 0) this.pending.idle = true;
-        else if (!this.pending || this.pending.started) this.finish();
+        // A run that never started ignores an earlier execution's end.
+        if (this.pending && this.pending.run !== 'waiting' && this.inboxInputs.size > 0) this.pending.run = 'idle';
+        else if (!this.pending || this.pending.run !== 'waiting') this.finish();
         break;
+      case 'session.inbox.enqueued': {
+        const item = isRecord(data.item) ? data.item : undefined;
+        // Subagent reports were settled above; shell reports open the reply they wake.
+        const report = item?.type === 'synthetic' ? formatOpencodeShellReport(item.payload) : null;
+        if (report) this.shellReports.set(String(data.inboxID), report);
+        break;
+      }
       case 'session.inbox.delivered': {
         const id = String(data.inboxID);
+        // A delivered shell report opens the automatic reply it wakes.
+        const report = this.shellReports.get(id);
+        if (report !== undefined) {
+          this.shellReports.delete(id);
+          this.emit({ type: 'task_notification', content: report });
+          break;
+        }
         const steer = this.inboxInputs.get(id);
         if (!steer) break;
         if (steer.kind === 'steer') {
@@ -375,9 +476,9 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
         break;
       }
       case 'session.inbox.cancelled': this.settleInboxInput(String(data.inboxID), false); break;
-      case 'session.execution.interrupted': if (!this.pending || this.pending.started) this.finish('cancelled'); break;
+      case 'session.execution.interrupted': if (!this.pending || this.pending.run !== 'waiting') this.finish('cancelled'); break;
       case 'session.execution.failed': this.fail(new Error(errorText(data.error))); break;
-      case 'permission.asked': void this.interact(data, false, child?.interactionTurnId).catch(error => this.fail(error)); break;
+      case 'permission.asked': void this.interact(data, false, child?.interactionTurnId, this.autoApproveFor(child)).catch(error => this.fail(error)); break;
       case 'form.created': if (form) void this.interact(form, true, child?.interactionTurnId).catch(error => this.fail(error)); break;
       case 'session.step.started': {
         const id = String(data.assistantMessageID);
@@ -402,7 +503,7 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
       case 'session.tool.called': {
         const tool = this.tools.get(key);
         if (!tool) break;
-        tool.input = normalizeOpencodeToolInput(tool.name, isRecord(data.input) ? data.input : {});
+        tool.input = normalizeOpencodeToolInput(tool.name, isRecord(data.input) ? data.input : {}, this.launch?.target);
         const name = normalizeOpencodeToolName(tool.name);
         this.emit({ type: 'tool_started', ...identity, name, input: tool.input, providerPayload: { rawName: tool.name, rawInput: data.input } }, child?.outputSessionId);
         if (child) {
@@ -416,10 +517,16 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
         const tool = this.tools.get(key);
         const metadata = isRecord(data.metadata) ? data.metadata : {};
         const turnId = child?.turnId ?? this.options.getActiveTurnId();
-        if (tool?.name === 'subagent' && typeof metadata.sessionID === 'string' && turnId && !this.children.has(metadata.sessionID)) {
-          const background = tool.input.run_in_background === true;
-          const interactionTurnId = (background ? this.options.onNativeTaskStarted?.(metadata.sessionID, turnId) : undefined) ?? child?.interactionTurnId ?? turnId;
-          this.children.set(metadata.sessionID, { outputSessionId: background ? metadata.sessionID : child?.outputSessionId ?? metadata.sessionID, toolCallId: identity.toolCallId, turnId, interactionTurnId, background, text: new Map(), progress: { startedAt: Date.now(), toolUses: 0, totalTokens: 0 } });
+        if (tool?.name === 'subagent' && typeof metadata.sessionID === 'string') {
+          if (turnId && !this.children.has(metadata.sessionID)) {
+            // Children keep their launching run's tool and approval policy, never a later run's.
+            const owner = child ?? this.pending;
+            const toolController = new AbortController();
+            const sessionTools = owner?.sessionTools ? { ...owner.sessionTools, signal: AbortSignal.any([owner.sessionTools.signal, toolController.signal]) } : undefined;
+            this.children.set(metadata.sessionID, { sessionTools, autoApprove: this.autoApproveFor(child), toolController, outputSessionId: child?.outputSessionId ?? metadata.sessionID, toolCallId: identity.toolCallId, cardId: child?.cardId ?? identity.toolCallId, turnId, interactionTurnId: child?.interactionTurnId ?? turnId, progress: { startedAt: Date.now(), toolUses: 0, totalTokens: 0 } });
+          }
+          this.spawnChildren.set(key, metadata.sessionID);
+          this.childLedger(metadata.sessionID).spawn(key, identity.toolCallId, opencodeTaskResultInterpreter.describeTask(tool.input).prompt);
         }
         if (tool && !this.previewStops.has(nativeSessionId) && tool.output !== null && typeof metadata.shellID === 'string') {
           tool.shell ??= new OpencodeShellOutput(this.requireClient(), metadata.shellID, content => {
@@ -443,9 +550,14 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
         const tool = this.tools.get(key);
         tool?.shell?.stop();
         const content = Array.isArray(data.content) ? data.content.filter(isRecord).flatMap(item => typeof item.text === 'string' ? [item.text] : []).join('\n') : '';
+        if (tool?.name === 'subagent') this.launchSpawn(tool, event.type === 'session.tool.failed', content, data.metadata, key);
         const result = normalizeOpencodeToolResult(tool?.name, content || (data.error ? errorText(data.error) : ''), { metadata: data.metadata });
-        this.emit({ type: 'tool_completed', ...identity, content: result.content, isError: event.type.endsWith('.failed') || result.isError, providerPayload: { rawName: tool?.name, rawInput: tool?.input, rawOutput: { ...data, metadata: data.metadata } }, resultDetails: tool ? normalizeOpencodeToolResultDetails(tool.name, tool.input, { output: content, metadata: data.metadata }) : undefined }, child?.outputSessionId);
+        this.emit({ type: 'tool_completed', ...identity, content: result.content, isError: event.type.endsWith('.failed') || result.isError, providerPayload: { rawName: tool?.name, rawInput: tool?.input, rawOutput: { ...data, metadata: data.metadata } }, resultDetails: tool ? normalizeOpencodeToolResultDetails(tool.name, tool.input, { output: content, metadata: data.metadata }, this.launch?.target) : undefined }, child?.outputSessionId);
         this.tools.delete(key);
+        break;
+      }
+      case 'session.retry.scheduled': {
+        this.emit({ type: 'notice', level: 'warning', message: t('chat.executionNotices.providerRetry', { attempt: String(data.attempt), message: errorText(data.error) }) });
         break;
       }
       case 'session.step.ended': this.emitUsage(data.tokens); break;
@@ -485,7 +597,12 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     }
   }
 
-  private async interact(data: Record<string, unknown>, question: boolean, childTurnId?: string): Promise<void> {
+  /** The approval mode of the run that owns native work: its child, the requested run, or for an automatic reply the latest run. */
+  private autoApproveFor(child: NativeChild | undefined): boolean {
+    return (child ?? this.pending)?.autoApprove ?? this.latestRunAutoApprove;
+  }
+
+  private async interact(data: Record<string, unknown>, question: boolean, childTurnId?: string, autoApprove = false): Promise<void> {
     const id = String(data.id);
     const turnId = childTurnId ?? this.options.getActiveTurnId();
     const pending = turnId ? this.interactions.begin(id) : null;
@@ -513,21 +630,35 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
         }
         const answer: Record<string, unknown> = {};
         for (const field of fields) {
-          const value = response.answers[String(field.key)];
+          const key = String(field.key);
+          const value = Object.hasOwn(response.answers, key) ? response.answers[key] : undefined;
           if (value === undefined) continue;
-          answer[String(field.key)] = Array.isArray(value) ? value : field.type === 'boolean' ? value.toLowerCase() === 'true' : field.type === 'number' || field.type === 'integer' ? Number(value) : value;
+          Object.defineProperty(answer, key, {
+            value: Array.isArray(value) ? value : field.type === 'boolean' ? value.toLowerCase() === 'true' : field.type === 'number' || field.type === 'integer' ? Number(value) : value,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
         await this.requireClient().request(`${route}/reply`, { method: 'POST', body: { answer } });
       } else {
-        if (this.autoApprove) {
+        const action = typeof data.action === 'string' ? data.action : undefined;
+        const toolName = normalizeOpencodeToolName(action);
+        if (autoApprove || isSessionTool(toolName)) {
           await this.requireClient().request(`${route}/reply`, { method: 'POST', body: { decision: 'once' } });
           return;
         }
+        const resources = Array.isArray(data.resources) ? data.resources.filter(resource => typeof resource === 'string') : [];
+        const description = typeof data.message === 'string' ? data.message
+          : action !== undefined ? `${action}: ${resources.join(', ')}`
+            : resources.length > 0 ? t('chat.approval.permissionReason', { reason: resources.join(', ') }) : t('chat.approval.permissionRequest');
+        const choices = opencodePermissionChoices(action, Array.isArray(data.save) ? data.save.filter(pattern => typeof pattern === 'string') : []);
         const response = await this.options.config.interactionPort.requestApproval({
-          ...identity, kind: 'approval', toolName: data.action === 'shell' ? 'bash' : String(data.action), input: { resources: data.resources, ...(isRecord(data.metadata) ? data.metadata : {}) }, description: typeof data.message === 'string' ? data.message : `${typeof data.action === 'string' ? data.action : 'Unknown action'}: ${Array.isArray(data.resources) ? data.resources.join(', ') : ''}`,
+          ...identity, kind: 'approval', toolName, input: { ...(isRecord(data.metadata) ? data.metadata : {}), resources: data.resources }, description,
+          decisionOptions: choices.map(choice => choice.option),
         }, signal);
         if (signal.aborted) return;
-        const reply = response.interactionId === id && response.decision === 'allow' ? 'once' : response.interactionId === id && response.decision === 'allow-always' ? 'always' : 'reject';
+        const reply = (response.interactionId === id ? resolveApprovalChoice(choices, response.value) : undefined) ?? 'reject';
         await this.requireClient().request(`${route}/reply`, { method: 'POST', body: { decision: reply } });
       }
     } catch (error) {
@@ -540,11 +671,76 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     }
   }
 
+  private childLedger(sessionId: string): OpencodeChildLedger {
+    let ledger = this.ledgers.get(sessionId);
+    if (!ledger) this.ledgers.set(sessionId, ledger = new OpencodeChildLedger());
+    return ledger;
+  }
+
+  /** The child prompts and assistant text that settle a child's spawns, whether or not its runtime is still active. */
+  private recordChildEntry(type: string, sessionId: string, data: Record<string, unknown>): void {
+    const ledger = this.ledgers.get(sessionId);
+    if (!ledger) return;
+    const inboxId = String(data.inboxID);
+    if (type === 'session.inbox.enqueued' && isRecord(data.item) && data.item.type === 'user') {
+      this.enqueuedPrompts.set(inboxId, isRecord(data.item.payload) && typeof data.item.payload.text === 'string' ? data.item.payload.text : '');
+    }
+    const prompt = type === 'session.inbox.delivered' || type === 'session.inbox.cancelled' ? this.enqueuedPrompts.get(inboxId) : undefined;
+    if (prompt !== undefined) {
+      this.enqueuedPrompts.delete(inboxId);
+      if (type === 'session.inbox.delivered') ledger.record({ kind: 'prompt', id: inboxId, text: prompt });
+    }
+    if (type === 'session.text.ended' && typeof data.assistantMessageID === 'string' && typeof data.ordinal === 'number') {
+      ledger.record({ kind: 'text', messageId: data.assistantMessageID, text: String(data.text) });
+    }
+  }
+
+  /**
+   * A spawn's result decides its launch. One whose child still runs moves that child to the background:
+   * always on 2.3, and on 2.2 when requested or detached. Spawn progress reports `running` for
+   * foreground children too, so only the result decides.
+   */
+  private launchSpawn(spawn: NativeTool, failed: boolean, result: string, metadata: unknown, key: string): void {
+    const childId = this.spawnChildren.get(key);
+    this.spawnChildren.delete(key);
+    const ledger = childId ? this.ledgers.get(childId) : undefined;
+    if (!childId || !ledger?.launch(key, classifyOpencodeLaunch(failed, result, { rawOutput: { metadata } }, spawn.input))) return;
+    const child = this.children.get(childId);
+    if (!child) return;
+    child.interactionTurnId = this.options.onNativeTaskStarted?.(childId, child.turnId) ?? child.interactionTurnId;
+    child.outputSessionId = childId;
+  }
+
+  /** Ends the spawns a terminal idle report settles; an interim report leaves them running. */
+  private settleReportedChild(item: unknown): void {
+    const report = isRecord(item) && item.type === 'synthetic' ? readOpencodeSubagentReport(item.payload) : null;
+    const ledger = report ? this.ledgers.get(report.childId) : undefined;
+    if (!report || !ledger) return;
+    const settled = ledger.report(report);
+    // Only a child this kernel ran has a turn its completions belong to.
+    const child = this.children.get(report.childId);
+    if (!child) return;
+    const ended = !ledger.hasBackground;
+    settled.forEach(({ toolCallId, settlement }, index) => {
+      this.options.onNativeTaskCompleted?.({
+        type: 'async_subagent_completed', originatingTurnId: child.turnId, subagentId: report.childId,
+        toolCallId, status: settlement.status, result: settlement.result, providerSessionId: this.sessionId ?? undefined,
+      }, ended && index === settled.length - 1);
+    });
+    if (ended) this.retireChild(report.childId, child);
+  }
+
+  private retireChild(sessionId: string, child: NativeChild): void {
+    child.toolController.abort();
+    this.children.delete(sessionId);
+    this.previewStops.delete(sessionId);
+    this.workChanged();
+  }
+
   private emitUsage(value: unknown): void {
     if (!isRecord(value)) return;
     const cache = isRecord(value.cache) ? value.cache : {};
-    const model = this.models.find(model => model.id === this.model?.id && model.providerID === this.model?.providerID);
-    const contextWindow = isRecord(model?.limit) ? count(model.limit.context) : 0;
+    const contextWindow = this.models.find(model => model.id === this.model?.id && model.providerID === this.model?.providerID)?.contextWindow ?? 0;
     const inputTokens = count(value.input);
     const cacheReadInputTokens = count(cache.read);
     const cacheCreationInputTokens = count(cache.write);
@@ -585,7 +781,7 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
       else steer.resolve(outcome);
     }
     // A steer admitted as the native execution ended runs as another native execution of this prompt.
-    if (this.pending?.idle && this.inboxInputs.size === 0) this.finish();
+    if (this.pending?.run === 'idle' && this.inboxInputs.size === 0) this.finish();
     this.workChanged();
   }
   private recallInboxInputs(): Promise<unknown> {
@@ -617,6 +813,7 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
   private finish(stopReason: 'end_turn' | 'cancelled' = 'end_turn'): void {
     const pending = this.pending;
     if (stopReason === 'end_turn' && pending?.error) { this.fail(pending.error); return; }
+    pending?.toolController.abort();
     this.pending = null;
     this.stopTools(this.sessionId ?? undefined);
     void this.recallInboxInputs();
@@ -628,6 +825,7 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     const error = cause instanceof Error ? cause : new Error(String(cause));
     if (this.disposed) return;
     const pending = this.pending;
+    pending?.toolController.abort();
     this.pending = null;
     this.stopTools(this.sessionId ?? undefined);
     void this.recallInboxInputs();
@@ -637,17 +835,12 @@ export class OpencodeHTTPSessionKernel implements OpencodeSessionKernel {
     this.workChanged();
   }
   private requireClient(): OpencodeServerLease {
-    if (!this.client || this.disposed) throw new Error('OpenCode HTTP session is not connected.');
+    if (!this.client || this.disposed) throw new Error('OpenCode session is not connected');
     return this.client;
   }
-  private resolveSystemPrompt({ profile, systemInstructions }: OpencodeKernelConnectOptions): string {
-    if (systemInstructions.kind === 'explicit') return systemInstructions.instructions;
-    const workspaceRoot = this.options.config.vaultWorkingDirectory;
-    return buildOpencodeSystemPrompt(profile, {
-      settings: getSystemPromptSettings(this.options.plugin, workspaceRoot),
-      titleLocale: resolveTitleGenerationLocale(this.options.plugin.settings),
-      workspaceRoot,
-    });
+  private requireLaunch(): NonNullable<typeof this.launch> {
+    if (!this.launch) throw new Error('OpenCode session is not connected');
+    return this.launch;
   }
 }
 
@@ -660,15 +853,33 @@ interface NativeSkillMention {
   mention: { start: number; end: number; text: string };
 }
 
-function toNativeInput(request: ACPPromptRequest): { text: string; files: Array<{ uri: string }> } {
-  return {
-    text: request.prompt.filter(block => block.type === 'text').map(block => block.text).join('\n'),
-    files: request.prompt.flatMap(block => block.type === 'image' ? [{ uri: `data:${block.mimeType};base64,${block.data}` }] : []),
-  };
-}
-
 function nativeMessageId(): string {
   return `msg_${randomUUID().replaceAll('-', '')}`;
+}
+
+/**
+ * The native permission choices, in native order. Native `always` saves the request's
+ * `save` patterns for the project and, without any, allows only once, so it is offered
+ * only with patterns. Values stay stable for scripted answers.
+ */
+function opencodePermissionChoices(
+  action: string | undefined,
+  save: readonly string[],
+): ProviderApprovalChoice<'once' | 'always' | 'reject'>[] {
+  const always: ProviderApprovalChoice<'always'>[] = save.length === 0 ? [] : [{
+    option: {
+      label: t('chat.approval.alwaysAllow'), value: 'Always allow', decision: 'allow-always',
+      description: action !== undefined && save.length === 1 && save[0] === '*'
+        ? t('chat.approval.alwaysAllowActionInProject', { action })
+        : t('chat.approval.alwaysAllowPatternsInProject', { patterns: save.join(', ') }),
+    },
+    reply: 'always',
+  }];
+  return [
+    { option: { label: t('chat.approval.allowOnce'), value: 'Allow once', decision: 'allow' }, reply: 'once' },
+    ...always,
+    { option: { label: t('chat.approval.deny'), value: 'Deny', decision: 'deny' }, reply: 'reject' },
+  ];
 }
 
 function count(value: unknown): number {

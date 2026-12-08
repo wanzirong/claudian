@@ -1,3 +1,4 @@
+import { setLocale, t } from '@/i18n/i18n';
 
 import {
   getActionDescription,
@@ -72,4 +73,26 @@ describe('getActionDescription', () => {
   it('describes unknown tools with JSON', () => {
     expect(getActionDescription('Custom', { a: 1 })).toBe('Custom: {"a":1}');
   });
+});
+
+
+it.each<readonly [string, Record<string, unknown>, () => string, boolean]>([
+  ['Bash', { command: 'git status' }, () => t('chat.approval.runCommand', { pattern: 'git status' }), true],
+  ['Read', { file_path: '/file.md' }, () => t('chat.approval.readFile', { pattern: '/file.md' }), true],
+  ['Write', { file_path: '/file.md' }, () => t('chat.approval.writeFile', { pattern: '/file.md' }), true],
+  ['Edit', { file_path: '/file.md' }, () => t('chat.approval.editFile', { pattern: '/file.md' }), true],
+  ['Glob', { pattern: '*.md' }, () => t('chat.approval.searchFiles', { pattern: '*.md' }), true],
+  ['Grep', { pattern: 'TODO' }, () => t('chat.approval.searchContent', { pattern: 'TODO' }), true],
+  ['Read', {}, () => t('chat.approval.readFile', { pattern: t('chat.approval.unknownPattern') }), true],
+  ['Custom', { text: 'Native content' }, () => 'Custom: {"text":"Native content"}', false],
+])('localizes %s descriptions without changing action patterns', (tool, input, expected, differsFromEnglish) => {
+  const pattern = getActionPattern(tool, input);
+  const english = expected();
+  setLocale('zh-CN');
+  try {
+    const localized = expected();
+    expect(localized !== english).toBe(differsFromEnglish);
+    expect(getActionDescription(tool, input)).toBe(localized);
+    expect(getActionPattern(tool, input)).toBe(pattern);
+  } finally { setLocale('en'); }
 });

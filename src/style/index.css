@@ -10,6 +10,8 @@
 /* Components */
 @import url("./components/tabs.css");
 @import url("./components/history.css");
+@import url("./components/session-projects.css");
+@import url("./components/live-sort.css");
 @import url("./components/messages.css");
 @import url("./components/nav-sidebar.css");
 @import url("./components/code.css");
@@ -18,7 +20,6 @@
 @import url("./components/citations.css");
 @import url("./components/toolcalls.css");
 @import url("./components/todo-list.css");
-@import url("./components/subagent.css");
 @import url("./components/input.css");
 @import url("./components/composer-editor.css");
 @import url("./components/context-tray.css");
@@ -26,11 +27,11 @@
 @import url("./components/composer-info-row.css");
 @import url("./components/composer-dropdown.css");
 @import url("./components/side-chat.css");
+@import url("./components/background-tasks.css");
 @import url("./components/zen-mode.css");
 
 /* Toolbar */
 @import url("./toolbar/model-selector.css");
-@import url("./toolbar/mode-selector.css");
 @import url("./toolbar/thinking-selector.css");
 @import url("./toolbar/permission-toggle.css");
 @import url("./toolbar/service-tier-toggle.css");
@@ -48,6 +49,7 @@
 
 /* Modals */
 @import url("./modals/fork-target.css");
+@import url("./modals/projects.css");
 
 /* Settings */
 @import url("./settings/base.css");

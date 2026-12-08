@@ -1,5 +1,7 @@
 import { Notice } from 'obsidian';
 
+import { t } from '@/i18n/i18n';
+
 const WIDE_SESSION_LAYOUT_MIN_WIDTH = 600;
 const MIN_CHAT_PANEL_WIDTH = 320;
 const MIN_SESSION_SIDEBAR_WIDTH = 180;
@@ -27,8 +29,8 @@ export interface DualPaneLayoutHooks {
   renderSidebar(): void;
   /** A compact layout was requested; sidebar interactions must stop before preview cleanup. */
   onLeaveWideRequested(): void;
-  /** Retains what must survive, then closes provisional previews before compact controls return. */
-  discardProvisionalTabs(): Promise<void> | void;
+  /** Releases the viewer slot (retaining what must survive) before compact controls return. */
+  releaseViewerSlot(): Promise<void> | void;
 }
 
 /**
@@ -44,7 +46,8 @@ export class DualPaneLayout {
   /** The latest request to leave the wide layout; only it reports a failed preview cleanup. */
   private compactRequestRevision = 0;
   private resizeObserver: ResizeObserver | null = null;
-  private resizeCleanup: (() => void) | null = null;
+  /** A held drag of the sidebar edge, with the container width it clamps to so moves do not force layout reads. */
+  private resizeDrag: { containerWidth: number; readonly cleanup: () => void } | null = null;
   private sidebarWidth: number | null = null;
 
   constructor(private readonly hooks: DualPaneLayoutHooks) {}
@@ -58,7 +61,7 @@ export class DualPaneLayout {
     this.elements = elements;
     const { containerEl, resizerEl } = elements;
     resizerEl.setAttribute('role', 'separator');
-    resizerEl.setAttribute('aria-label', 'Resize conversation sessions');
+    resizerEl.setAttribute('aria-label', t('chat.tabNavigation.resize'));
     resizerEl.setAttribute('aria-orientation', 'vertical');
     resizerEl.setAttribute('tabindex', '0');
     resizerEl.addEventListener('pointerdown', (event) => this.startResize(event));
@@ -115,7 +118,12 @@ export class DualPaneLayout {
       && width >= WIDE_SESSION_LAYOUT_MIN_WIDTH;
     if (shouldUseWideLayout === this.requestedWide) {
       if (shouldUseWideLayout && this.wide) {
-        if (this.sidebarWidth !== null) this.setSidebarWidth(this.sidebarWidth);
+        if (this.sidebarWidth !== null || this.resizeDrag) {
+          const containerWidth = containerEl.getBoundingClientRect().width;
+          // A held drag clamps to the current width even before its first move sets one.
+          if (this.resizeDrag) this.resizeDrag.containerWidth = containerWidth;
+          if (this.sidebarWidth !== null) this.setSidebarWidth(this.sidebarWidth, containerWidth);
+        }
         if (renderSidebar) this.hooks.renderSidebar();
       }
       return;
@@ -144,13 +152,13 @@ export class DualPaneLayout {
   }
 
   private async completeCompactTransition(requestRevision: number): Promise<void> {
-    // The tab manager owns preview cleanup and joins overlapping requests to one run.
+    // The viewer slot owns preview cleanup and joins overlapping requests to one run.
     try {
-      await this.hooks.discardProvisionalTabs();
+      await this.hooks.releaseViewerSlot();
     } catch {
       // Overlapping requests share one cleanup, so only the latest one reports its failure.
       if (requestRevision === this.compactRequestRevision) {
-        new Notice('Failed to close the provisional session preview');
+        new Notice(t('chat.tabNavigation.previewCloseFailed'));
       }
     }
     const containerEl = this.elements?.containerEl;
@@ -174,7 +182,7 @@ export class DualPaneLayout {
 
     const handlePointerMove = (moveEvent: PointerEvent): void => {
       const direction = this.hooks.getSettings()?.dualPaneSide === 'left' ? 1 : -1;
-      this.setSidebarWidth(startWidth + direction * (moveEvent.clientX - startX));
+      this.setSidebarWidth(startWidth + direction * (moveEvent.clientX - startX), drag.containerWidth);
     };
     const handlePointerEnd = (): void => this.stopResize();
 
@@ -182,18 +190,22 @@ export class DualPaneLayout {
     ownerDocument.addEventListener('pointerup', handlePointerEnd);
     ownerDocument.addEventListener('pointercancel', handlePointerEnd);
     elements.containerEl.addClass('claudian-resizing-session-sidebar');
-    this.resizeCleanup = () => {
-      ownerDocument.removeEventListener('pointermove', handlePointerMove);
-      ownerDocument.removeEventListener('pointerup', handlePointerEnd);
-      ownerDocument.removeEventListener('pointercancel', handlePointerEnd);
-      elements.containerEl.removeClass('claudian-resizing-session-sidebar');
+    const drag = {
+      containerWidth: elements.containerEl.getBoundingClientRect().width,
+      cleanup: () => {
+        ownerDocument.removeEventListener('pointermove', handlePointerMove);
+        ownerDocument.removeEventListener('pointerup', handlePointerEnd);
+        ownerDocument.removeEventListener('pointercancel', handlePointerEnd);
+        elements.containerEl.removeClass('claudian-resizing-session-sidebar');
+      },
     };
+    this.resizeDrag = drag;
   }
 
   private stopResize(): void {
-    const cleanup = this.resizeCleanup;
-    this.resizeCleanup = null;
-    cleanup?.();
+    const drag = this.resizeDrag;
+    this.resizeDrag = null;
+    drag?.cleanup();
   }
 
   private handleResizeKeydown(event: KeyboardEvent): void {
@@ -209,14 +221,13 @@ export class DualPaneLayout {
     const delta = event.key === growsToward
       ? SESSION_RESIZE_KEYBOARD_STEP
       : -SESSION_RESIZE_KEYBOARD_STEP;
-    this.setSidebarWidth(currentWidth + delta);
+    this.setSidebarWidth(currentWidth + delta, elements.containerEl.getBoundingClientRect().width);
   }
 
-  private setSidebarWidth(requestedWidth: number): void {
+  private setSidebarWidth(requestedWidth: number, totalWidth: number): void {
     const elements = this.elements;
     if (!elements) return;
 
-    const totalWidth = elements.containerEl.getBoundingClientRect().width;
     const maxWidth = Math.max(
       MIN_SESSION_SIDEBAR_WIDTH,
       totalWidth - MIN_CHAT_PANEL_WIDTH - SESSION_RESIZER_WIDTH,

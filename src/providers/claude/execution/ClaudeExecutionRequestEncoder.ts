@@ -5,41 +5,40 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 
 import { parseCompactCommand } from '@/core/commands/compactCommand';
+import { resolveExecutionTargetAsync } from '@/core/process/execution-target/ExecutionTargetResolver';
+import type { ExecutionTarget } from '@/core/process/execution-target/types';
 import {
   buildContextFromHistory,
   buildPromptWithHistoryContext,
 } from '@/core/prompt/historyContext';
-import {
-  appendLinkedContent,
-  appendLinkedContentBody,
-  appendSelectionContexts,
-  appendSessionReferences,
-} from '@/core/prompt/promptContext';
+import { appendExecutionContext } from '@/core/prompt/promptContext';
 
 import type {
   ProviderExecutionRequest,
   ProviderSessionConfig,
+  ProviderToolPolicy,
 } from '../../../core/execution';
-import { buildSystemPrompt } from '../../../core/prompt/mainAgent';
 import { ProviderModelUnavailableError } from '../../../core/providers/models/ProviderModelUnavailableError';
-import type { ProviderHost } from '../../../core/providers/ProviderHost';
-import { ProviderSettingsCoordinator } from '../../../core/providers/ProviderSettingsCoordinator';
+import type { ProviderRuntimeHost, ProviderSelectionDefaults } from '../../../core/providers/ProviderRuntimeHost';
 import {
   isReadOnlyTool,
   READ_ONLY_TOOLS,
 } from '../../../core/tools/toolNames';
 import type { ImageAttachment } from '../../../core/types';
-import type { ClaudianSettings } from '../../../core/types/settings';
+import { decodeClaudeConfig } from '../config';
 import { findEnabledClaudeModelOption } from '../modelOptions';
 import { toClaudeRuntimeModelId } from '../modelSelection';
-import { isClaudePermissionMode, toClaudeSDKPermissionMode } from '../permissionModes';
+import {
+  CLAUDE_FALLBACK_PERMISSION_MODE,
+  isClaudePermissionMode,
+  toClaudeSDKPermissionMode,
+} from '../permissionModes';
 import { buildClaudeLaunchOptions } from '../runtime/probeClaudeRuntime';
 import {
   DISABLED_BUILTIN_SUBAGENTS,
   DISABLED_BUILTIN_TASK_TOOLS,
   UNSUPPORTED_SDK_TOOLS,
 } from '../runtime/types';
-import { getClaudeProviderSettings } from '../settings';
 import {
   type EffortLevel,
   isEffortLevel,
@@ -58,6 +57,7 @@ export interface ClaudeNativeResume {
 }
 
 export interface ClaudeEncodedExecutionRequest {
+  readonly executionTarget: ExecutionTarget;
   readonly prompt: string;
   readonly images: ImageAttachment[];
   readonly options: Options;
@@ -69,6 +69,7 @@ export interface ClaudeEncodedExecutionRequest {
   readonly sdkPermissionMode: SDKPermissionMode;
   readonly restartKey: string;
   readonly allowedTools: ReadonlySet<string> | null;
+  readonly toolPolicy: ProviderToolPolicy;
 }
 
 export interface ClaudeEncodedSteer {
@@ -77,7 +78,7 @@ export interface ClaudeEncodedSteer {
 }
 
 export interface ClaudeExecutionRequestEncoderDeps {
-  readonly host: ProviderHost;
+  readonly host: ProviderRuntimeHost;
 }
 
 export class ClaudeExecutionRequestEncoder {
@@ -91,15 +92,18 @@ export class ClaudeExecutionRequestEncoder {
     resume: ClaudeNativeResume,
     replayConversationHistory: boolean,
   ): Promise<ClaudeEncodedExecutionRequest> {
-    const cliPath = await this.deps.host.getResolvedProviderCliPath('claude');
+    const target = await resolveExecutionTargetAsync({
+      settings: decodeClaudeConfig(this.deps.host.config), hostVaultPath: sessionConfig.workingDirectory,
+    });
+    const cliPath = await this.deps.host.resolveCliPath({ executionTarget: target });
     if (!cliPath) {
       throw new Error('Claude Code CLI not found');
     }
 
-    const settings = this.#resolveSettings(request);
-    const claudeSettings = getClaudeProviderSettings(settings);
-    const selected = findEnabledClaudeModelOption(this.deps.host.settings, settings.model);
-    if (!getClaudeProviderSettings(this.deps.host.settings).enabled || !selected) {
+    const selection = this.#resolveSelection(request);
+    const claudeSettings = decodeClaudeConfig(this.deps.host.config);
+    const selected = findEnabledClaudeModelOption(this.deps.host, selection.model ?? '');
+    if (!claudeSettings.enabled || !selected) {
       throw new ProviderModelUnavailableError('Claude Code');
     }
     const model = toClaudeRuntimeModelId(selected.value);
@@ -109,7 +113,7 @@ export class ClaudeExecutionRequestEncoder {
         selected.supportedEffortLevels ?? [],
         isEffortLevel(request.configuration.reasoning)
           ? request.configuration.reasoning
-          : settings.effortLevel,
+          : selection.effortLevel,
       );
     const requestedEffort = request.configuration.reasoning;
     if (requestedEffort != null && (!isEffortLevel(requestedEffort)
@@ -117,7 +121,7 @@ export class ClaudeExecutionRequestEncoder {
       throw new Error(`Claude model "${model}" does not support reasoning effort "${request.configuration.reasoning}".`);
     }
     const sdkPermissionMode = toClaudeSDKPermissionMode(
-      isClaudePermissionMode(settings.permissionMode) ? settings.permissionMode : 'manual',
+      isClaudePermissionMode(selection.permissionMode) ? selection.permissionMode : CLAUDE_FALLBACK_PERMISSION_MODE,
     );
     const compact = parseCompactCommand(getRequestInputText(request));
     if (compact && replayConversationHistory && request.conversationHistory?.length) {
@@ -132,21 +136,16 @@ export class ClaudeExecutionRequestEncoder {
         request.configuration.systemInstructions.instructions.trim(),
         EXPLICIT_PROTOCOL_INSTRUCTIONS,
       ].filter(Boolean).join('\n\n')
-      : buildSystemPrompt({
-        mediaFolder: settings.mediaFolder,
-        customPrompt: settings.systemPrompt,
-        vaultPath: sessionConfig.vaultWorkingDirectory,
-        userName: settings.userName,
-      });
+      : request.configuration.systemInstructions.instructions;
     const promptSuggestions = Boolean(
       request.configuration.promptSuggestions && claudeSettings.promptSuggestions,
     );
     const options: Options = {
       ...buildClaudeLaunchOptions(
         this.deps.host,
-        sessionConfig.vaultWorkingDirectory,
+        sessionConfig.workingDirectory,
         cliPath,
-        { settings },
+        { executionTarget: target },
       ),
       systemPrompt: {
         type: 'custom',
@@ -154,7 +153,6 @@ export class ClaudeExecutionRequestEncoder {
         snapshot: false,
       },
       model,
-      ...(request.configuration.readableRoots?.length ? { additionalDirectories: [...request.configuration.readableRoots] } : {}),
       ...(effort ? { effort } : {}),
       ...(claudeSettings.outputStyle || promptSuggestions ? {
         settings: {
@@ -208,6 +206,7 @@ export class ClaudeExecutionRequestEncoder {
     }
 
     return {
+      executionTarget: target,
       prompt,
       images: compact ? [] : encodeImages(request),
       options,
@@ -217,9 +216,12 @@ export class ClaudeExecutionRequestEncoder {
       outputStyle: claudeSettings.outputStyle,
       restartKey: JSON.stringify({
         systemPrompt,
+        sessionTools: Boolean(sessionConfig.sessionTools),
         tools: policy.tools,
         hooks: Boolean(policy.hooks),
         cliPath,
+        target,
+        cwd: options.cwd,
         settingSources: options.settingSources,
         additionalDirectories: options.additionalDirectories,
         enableChrome: claudeSettings.enableChrome,
@@ -227,6 +229,7 @@ export class ClaudeExecutionRequestEncoder {
         promptSuggestions: options.promptSuggestions,
       }),
       allowedTools: policy.allowedTools,
+      toolPolicy: request.toolPolicy,
     };
   }
 
@@ -238,41 +241,22 @@ export class ClaudeExecutionRequestEncoder {
     };
   }
 
-  #resolveSettings(request: ProviderExecutionRequest): ClaudianSettings {
-    const settings = { ...ProviderSettingsCoordinator.getProviderSettingsSnapshot(
-      this.deps.host.settings,
-      'claude',
-    ) };
-    if (request.configuration.model?.trim()) {
-      settings.model = request.configuration.model;
-    }
+  /** Claude's own projected selections, overridden by the request's explicit choices. */
+  #resolveSelection(request: ProviderExecutionRequest): ProviderSelectionDefaults {
+    const { model, permissionMode, effortLevel } = this.deps.host.providerSelection;
     const requestedMode = request.configuration.permissionMode;
-    if (isClaudePermissionMode(requestedMode)) {
-      settings.permissionMode = requestedMode;
-    }
-    if (isEffortLevel(request.configuration.reasoning)) {
-      settings.effortLevel = request.configuration.reasoning;
-    }
-    return settings;
+    return {
+      model: request.configuration.model?.trim() ? request.configuration.model : model,
+      permissionMode: isClaudePermissionMode(requestedMode) ? requestedMode : permissionMode,
+      effortLevel: isEffortLevel(request.configuration.reasoning) ? request.configuration.reasoning : effortLevel,
+    };
   }
 
   #encodePrompt(
     request: ProviderExecutionRequest,
     replayConversationHistory: boolean,
   ): string {
-    let prompt = getRequestInputText(request);
-    const context = request.context;
-    if (context?.linkedContent) {
-      prompt = context.linkedContent.content === undefined
-        ? appendLinkedContent(prompt, context.linkedContent.path)
-        : appendLinkedContentBody(
-          prompt,
-          context.linkedContent.path,
-          context.linkedContent.content,
-        );
-    }
-    prompt = appendSelectionContexts(prompt, context);
-    prompt = appendSessionReferences(prompt, context?.sessionReferences);
+    const prompt = appendExecutionContext(getRequestInputText(request), request.context);
 
     const history = replayConversationHistory
       ? request.conversationHistory
@@ -309,9 +293,13 @@ function resolveToolPolicy(request: ProviderExecutionRequest): {
   allowedTools: ReadonlySet<string> | null;
 } {
   switch (request.toolPolicy.kind) {
+    // `tools` limits built-in tools only; the hook also stops MCP tools, whatever the permission mode.
     case 'passive':
       return {
         tools: [],
+        hooks: {
+          PreToolUse: [createToolGateHook(() => false, 'Passive')],
+        },
         allowedTools: new Set(),
       };
     case 'read-only': {
@@ -319,33 +307,25 @@ function resolveToolPolicy(request: ProviderExecutionRequest): {
       return {
         tools: [...READ_ONLY_TOOLS],
         hooks: {
-          PreToolUse: [createReadOnlyHook()],
+          PreToolUse: [createToolGateHook(isReadOnlyTool, 'Read-only')],
         },
         allowedTools,
       };
     }
-    case 'allow-list': {
-      const names = uniqueStrings(request.toolPolicy.names);
-      return {
-        tools: names,
-        allowedTools: new Set(names),
-      };
-    }
     case 'provider-default':
-    case 'unrestricted':
       return {
         allowedTools: null,
       };
   }
 }
 
-function createReadOnlyHook(): HookCallbackMatcher {
+function createToolGateHook(isAllowed: (toolName: string) => boolean, policyLabel: string): HookCallbackMatcher {
   return {
     hooks: [async (hookInput) => {
       const toolName = hookInput.hook_event_name === 'PreToolUse'
         ? hookInput.tool_name
         : '';
-      if (isReadOnlyTool(toolName)) {
+      if (isAllowed(toolName)) {
         return { continue: true };
       }
       return {
@@ -354,13 +334,9 @@ function createReadOnlyHook(): HookCallbackMatcher {
           hookEventName: 'PreToolUse' as const,
           permissionDecision: 'deny' as const,
           permissionDecisionReason:
-            `Read-only execution: tool "${toolName}" is not allowed.`,
+            `${policyLabel} execution: tool "${toolName}" is not allowed.`,
         },
       };
     }],
   };
-}
-
-function uniqueStrings(values: readonly string[]): string[] {
-  return [...new Set(values.filter((value) => value.trim().length > 0))];
 }

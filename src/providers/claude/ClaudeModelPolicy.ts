@@ -1,9 +1,9 @@
+import { createPermissionModePolicy } from '../../core/providers/permissionModes';
 import { formatReasoningValueLabel } from '../../core/providers/reasoning';
 import type {
   ProviderModelPolicy,
   ProviderUIOption,
 } from '../../core/providers/types';
-import { getCustomModelIds } from './env/claudeModelEnv';
 import {
   findClaudeModelOption,
   findClaudeModelSelectionOption,
@@ -14,8 +14,11 @@ import {
 } from './modelOptions';
 import { isClaudeModelSelectionId, toClaudeRuntimeModelId } from './modelSelection';
 import { CLAUDE_MODEL_TIER_PATTERN, isClaudeModelTier } from './modelTiers';
-import { CLAUDE_PERMISSION_MODE_POLICY } from './permissionModes';
-import { getClaudeProviderSettings, updateClaudeProviderSettings } from './settings';
+import {
+  CLAUDE_FALLBACK_PERMISSION_MODE,
+  CLAUDE_PERMISSION_MODE_DEFINITIONS,
+} from './permissionModes';
+import { getClaudeModelSource } from './settings';
 import {
   isDefaultClaudeModel,
   resolveSupportedEffortLevel
@@ -23,25 +26,27 @@ import {
 
 const VERSIONED_CLAUDE_MODEL = new RegExp(`^claude-(?:${CLAUDE_MODEL_TIER_PATTERN})-`);
 
+const CLAUDE_PERMISSION_MODE_POLICY = createPermissionModePolicy(CLAUDE_PERMISSION_MODE_DEFINITIONS, {
+  fallbackValue: CLAUDE_FALLBACK_PERMISSION_MODE,
+  defaultValue: 'auto',
+});
+
 export const claudeModelPolicy: ProviderModelPolicy = {
   permissionModes: CLAUDE_PERMISSION_MODE_POLICY,
-  customModelAliases: {
-    get: settings => getClaudeProviderSettings(settings).modelAliases,
-    update: (settings, modelAliases) => { updateClaudeProviderSettings(settings, { modelAliases }); },
-  },
   getModelOptions(settings) {
-    return getClaudeModelOptions(settings);
+    return getClaudeModelOptions(getClaudeModelSource(settings));
   },
 
   getDefaultModel(settings) {
-    return getClaudeModelOptions(settings)[0]?.value ?? null;
+    return getClaudeModelOptions(getClaudeModelSource(settings))[0]?.value ?? null;
   },
 
   ownsModel(model: string, settings: Record<string, unknown>): boolean {
     const runtimeModel = toClaudeRuntimeModelId(model);
+    const source = getClaudeModelSource(settings);
     return VERSIONED_CLAUDE_MODEL.test(model) || isClaudeModelSelectionId(model) || isClaudeModelTier(runtimeModel)
-      || getClaudeVisibleModelIds(settings).some(id => toClaudeRuntimeModelId(id) === runtimeModel)
-      || Boolean(findClaudeModelOption(getClaudeModelCatalog(settings), model));
+      || getClaudeVisibleModelIds(source).some(id => toClaudeRuntimeModelId(id) === runtimeModel)
+      || Boolean(findClaudeModelOption(getClaudeModelCatalog(source), model));
   },
 
   // Claude reasoning is effort-only: every model reads `effortLevel`.
@@ -51,7 +56,7 @@ export const claudeModelPolicy: ProviderModelPolicy = {
   },
 
   getReasoningOptions(model: string, settings: Record<string, unknown>): ProviderUIOption[] {
-    return getClaudeSupportedEffortLevels(settings, model)
+    return getClaudeSupportedEffortLevels(getClaudeModelSource(settings), model)
       .map(value => ({ value, label: formatReasoningValueLabel(value) }));
   },
 
@@ -73,14 +78,10 @@ export const claudeModelPolicy: ProviderModelPolicy = {
   // anything else may only follow an enabled model, and an unresolved model is returned unchanged.
   // Availability canonicalization is therefore the same operation.
   normalizeAvailableModelSelection: normalizeClaudeModelSelection,
-
-  getCustomModelIds(envVars: Record<string, string>): Set<string> {
-    return getCustomModelIds(envVars);
-  }
 };
 
 function normalizeClaudeModelSelection(model: string, settings: Record<string, unknown>): string {
-  return findClaudeModelSelectionOption(settings, model)?.value ?? model;
+  return findClaudeModelSelectionOption(getClaudeModelSource(settings), model)?.value ?? model;
 }
 
 function applyClaudeEffortSetting(model: string, settings: unknown): void {
@@ -94,5 +95,5 @@ function applyClaudeEffortSetting(model: string, settings: unknown): void {
  */
 function resolveClaudeEffortSetting(model: string, settings: Record<string, unknown>): string {
   const saved = typeof settings.effortLevel === 'string' ? settings.effortLevel : '';
-  return resolveSupportedEffortLevel(getClaudeSupportedEffortLevels(settings, model), saved) ?? saved;
+  return resolveSupportedEffortLevel(getClaudeSupportedEffortLevels(getClaudeModelSource(settings), model), saved) ?? saved;
 }

@@ -5,9 +5,16 @@
  * them clickable to open the file in Obsidian.
  */
 
-import type { App, WorkspaceLeaf } from 'obsidian';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+import type { App, PaneType, TFile, WorkspaceLeaf } from 'obsidian';
+import { Keymap, normalizePath, Notice } from 'obsidian';
+
+import { isBackslashEscaped, transformMarkdownSegments } from './markdownSegments';
 import { getVaultFileByPath } from './obsidianCompat';
+import { getVaultPath } from './path';
 
 /**
  * Regex pattern to match Obsidian wikilinks in text content.
@@ -20,7 +27,7 @@ import { getVaultFileByPath } from './obsidianCompat';
  *
  * Does NOT match image embeds ![[image.png]] (those are handled separately).
  */
-const WIKILINK_PATTERN_SOURCE = '(?<!!)\\[\\[([^\\]|#^]+)(?:#[^\\]|]+)?(?:\\^[^\\]|]+)?(?:\\|[^\\]]+)?\\]\\]';
+const WIKILINK_PATTERN_SOURCE = '(?<!!)\\[\\[([^\\]|#^]*)(?:#[^\\]|]+)?(?:\\^[^\\]|]+)?(?:\\|[^\\]]+)?\\]\\]';
 
 /** Creates a fresh regex instance to avoid global state issues */
 function createWikilinkPattern(): RegExp {
@@ -40,8 +47,8 @@ function buildWikilinkMatch(
   linkPath: string,
   index: number
 ): WikilinkMatch {
-  const pipeIndex = fullMatch.lastIndexOf('|');
-  const displayText = pipeIndex > 0 ? fullMatch.slice(pipeIndex + 1, -2) : linkPath;
+  const pipeIndex = fullMatch.indexOf('|');
+  const displayText = pipeIndex > 0 ? fullMatch.slice(pipeIndex + 1, -2) : linkPath || extractLinkTarget(fullMatch);
 
   return {
     index,
@@ -62,12 +69,12 @@ function extractLinkTarget(fullMatch: string): string {
  * Finds all wikilinks in text that exist in the vault.
  * Sorted by index descending for end-to-start processing.
  */
-function findWikilinks(app: App, text: string): WikilinkMatch[] {
-  return parseWikilinks(text).filter(match => fileExistsInVault(app, match.linkPath));
+function findWikilinks(app: App, text: string, sourcePath: string): WikilinkMatch[] {
+  return parseWikilinks(text, sourcePath).filter(match => fileExistsInVault(app, match.linkPath, sourcePath));
 }
 
-/** Parses wikilink source in descending offset order for text replacement. */
-export function parseWikilinks(text: string): WikilinkMatch[] {
+/** Parses source for text replacement; same-note targets need an explicit note context. */
+export function parseWikilinks(text: string, sourcePath = ''): WikilinkMatch[] {
   const pattern = createWikilinkPattern();
   const matches: WikilinkMatch[] = [];
 
@@ -75,6 +82,8 @@ export function parseWikilinks(text: string): WikilinkMatch[] {
   while ((match = pattern.exec(text)) !== null) {
     const fullMatch = match[0];
     const linkPath = match[1];
+    // A same-note target is meaningful only for a consumer with an explicit source.
+    if (!linkPath && (!sourcePath || !extractLinkTarget(fullMatch).startsWith('#'))) continue;
 
     matches.push(buildWikilinkMatch(fullMatch, linkPath, match.index));
   }
@@ -82,8 +91,9 @@ export function parseWikilinks(text: string): WikilinkMatch[] {
   return matches.sort((a, b) => b.index - a.index);
 }
 
-function fileExistsInVault(app: App, linkPath: string): boolean {
-  const file = app.metadataCache.getFirstLinkpathDest(linkPath, '');
+function fileExistsInVault(app: App, linkPath: string, sourcePath: string): boolean {
+  if (!linkPath) return !!sourcePath && !!getVaultFileByPath(app, sourcePath);
+  const file = app.metadataCache.getFirstLinkpathDest(linkPath, sourcePath);
   if (file) {
     return true;
   }
@@ -127,14 +137,14 @@ function createWikilink(
   });
 }
 
-function repairEmptyInternalLink(app: App, link: HTMLAnchorElement): void {
+function repairEmptyInternalLink(app: App, link: HTMLAnchorElement, sourcePath: string): void {
   if ((link.textContent || '').trim()) return;
 
   const linkTarget = link.dataset.href || link.getAttribute('data-href') || link.getAttribute('href');
   if (!linkTarget) return;
 
   const linkPath = extractLinkPathFromTarget(linkTarget);
-  if (!linkPath || !fileExistsInVault(app, linkPath)) return;
+  if (!linkPath || !fileExistsInVault(app, linkPath, sourcePath)) return;
 
   link.classList.add('claudian-file-link');
   if (!link.dataset.href) {
@@ -143,50 +153,150 @@ function repairEmptyInternalLink(app: App, link: HTMLAnchorElement): void {
   link.textContent = linkTarget;
 }
 
-async function openFileLink(app: App, linkTarget: string): Promise<void> {
-  const linkPath = extractLinkPathFromTarget(linkTarget);
-  const file = app.metadataCache.getFirstLinkpathDest(linkPath, '');
+const NON_EDITOR_FILE_VIEW_TYPES = new Set([
+  'outline',
+  'backlink',
+  'outgoing-link',
+  'localgraph',
+  'file-properties',
+]);
+
+function findExistingEditorLeaf(app: App, filePath: string): WorkspaceLeaf | undefined {
   let existingLeaf: WorkspaceLeaf | undefined;
-  if (file) {
-    app.workspace.iterateAllLeaves(leaf => {
-      if (!existingLeaf && leaf.getViewState().state?.file === file.path) {
-        existingLeaf = leaf;
-      }
-    });
+  const { leftSplit, rightSplit } = app.workspace;
+  app.workspace.iterateAllLeaves(leaf => {
+    if (existingLeaf) return;
+    // Sidebar and companion views such as Outline and Backlinks also keep the path of the note they track.
+    const root = leaf.getRoot();
+    if (root === leftSplit || root === rightSplit) return;
+    const viewState = leaf.getViewState();
+    if (viewState.type && NON_EDITOR_FILE_VIEW_TYPES.has(viewState.type)) return;
+    if (viewState.state?.file === filePath) {
+      existingLeaf = leaf;
+    }
+  });
+  return existingLeaf;
+}
+
+async function openFileLink(app: App, linkTarget: string, sourcePath: string, newPane: PaneType | boolean): Promise<void> {
+  if (newPane) {
+    await app.workspace.openLinkText(linkTarget, sourcePath, newPane);
+    return;
   }
+  const linkPath = extractLinkPathFromTarget(linkTarget);
+  const file = linkPath
+    ? app.metadataCache.getFirstLinkpathDest(linkPath, sourcePath)
+    : sourcePath ? getVaultFileByPath(app, sourcePath) : null;
+  const existingLeaf = file ? findExistingEditorLeaf(app, file.path) : undefined;
   if (existingLeaf) {
     await app.workspace.revealLeaf(existingLeaf);
     const subpath = linkTarget.slice(linkPath.length);
     existingLeaf.setEphemeralState({ focus: true, ...(subpath ? { subpath } : {}) });
     return;
   }
-  await app.workspace.openLinkText(linkTarget, '', 'tab');
+  await app.workspace.openLinkText(linkTarget, sourcePath, 'tab');
+}
+
+function parseLineAnchor(hash: string): number | undefined {
+  const match = hash.match(/^#L([1-9]\d*)(?:-L?[1-9]\d*)?$/);
+  if (!match) return undefined;
+
+  const startLine = Number(match[1]);
+  return Number.isSafeInteger(startLine) ? startLine - 1 : undefined;
+}
+
+function resolveVaultFileURL(app: App, href: string): { file: TFile; line?: number } | null {
+  const vaultPath = getVaultPath(app);
+  if (!vaultPath) return null;
+
+  try {
+    const url = new URL(href);
+    // Reject non-local hosts before touching disk, and reject query/directory URLs to avoid ambiguity.
+    if (url.protocol !== 'file:' || url.hostname !== '' || url.search !== '' || url.pathname.endsWith('/')) {
+      return null;
+    }
+    const realVault = fs.realpathSync.native(vaultPath);
+    const realCandidate = fs.realpathSync.native(fileURLToPath(url));
+    const relative = path.relative(realVault, realCandidate);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return null;
+    }
+    if (path.sep === '/' && relative.includes('\\')) return null;
+    const file = getVaultFileByPath(app, normalizePath(relative));
+    if (!file) return null;
+    return { file, line: parseLineAnchor(url.hash) };
+  } catch {
+    return null;
+  }
+}
+
+async function openResolvedVaultFile(
+  app: App,
+  file: TFile,
+  line: number | undefined,
+  newPane: PaneType | boolean,
+): Promise<void> {
+  if (!newPane) {
+    const existingLeaf = findExistingEditorLeaf(app, file.path);
+    if (existingLeaf) {
+      await app.workspace.revealLeaf(existingLeaf);
+      existingLeaf.setEphemeralState({ focus: true, ...(line !== undefined ? { line } : {}) });
+      return;
+    }
+  }
+  const leaf = app.workspace.getLeaf(newPane || 'tab');
+  await leaf.openFile(file, line !== undefined ? { eState: { line } } : undefined);
+}
+
+function reportOpenFileFailure(): void {
+  // Utility modules are architectural leaves and cannot import i18n; reuse the existing generic notice.
+  new Notice('Failed to open file.');
 }
 
 /**
  * Registers a delegated click handler for file links on a container.
  * Should be called once on the messages container.
- * Handles both our custom .claudian-file-link and Obsidian's .internal-link.
+ * Handles .claudian-file-link, Obsidian's .internal-link, and in-vault file:// anchors.
  */
 export function registerFileLinkHandler(
   app: App,
   container: HTMLElement,
+  sourcePath = '',
 ): () => void {
   const handler = (event: MouseEvent) => {
-    const target = event.target as HTMLElement;
-    // Handle both our links and Obsidian's internal links
-    const link = target.closest('.claudian-file-link, .internal-link') as HTMLAnchorElement;
+    if (event.type === 'auxclick' && event.button !== 1) return;
+    const targetNode = event.target as Node | null;
+    const target = targetNode && (targetNode.nodeType === 1 ? (targetNode as Element) : targetNode.parentElement);
+    if (!target) return;
 
+    // Handle both our links and Obsidian's internal links
+    const link = target.closest<HTMLAnchorElement>('.claudian-file-link, .internal-link');
     if (link) {
       event.preventDefault();
       const linkTarget = link.dataset.href || link.getAttribute('href');
       if (linkTarget) {
-        void openFileLink(app, linkTarget);
+        void openFileLink(app, linkTarget, sourcePath, Keymap.isModEvent(event)).catch(reportOpenFileFailure);
       }
+      return;
     }
+
+    if (event.defaultPrevented) return;
+    const anchor = target.closest('a[href]');
+    const href = anchor?.getAttribute('href')?.trim();
+    if (!href || !/^file:/i.test(href)) return;
+
+    const resolved = resolveVaultFileURL(app, href);
+    if (!resolved) return;
+
+    event.preventDefault();
+    void openResolvedVaultFile(app, resolved.file, resolved.line, Keymap.isModEvent(event)).catch(reportOpenFileFailure);
   };
   container.addEventListener('click', handler);
-  return () => container.removeEventListener('click', handler);
+  container.addEventListener('auxclick', handler);
+  return () => {
+    container.removeEventListener('click', handler);
+    container.removeEventListener('auxclick', handler);
+  };
 }
 
 function buildFragmentWithLinks(parent: HTMLElement, text: string, matches: WikilinkMatch[]): DocumentFragment {
@@ -218,11 +328,11 @@ function buildFragmentWithLinks(parent: HTMLElement, text: string, matches: Wiki
   return fragment;
 }
 
-function processTextNode(app: App, node: Text): boolean {
+function processTextNode(app: App, node: Text, sourcePath: string): boolean {
   const text = node.textContent;
   if (!text || !text.includes('[[')) return false;
 
-  const matches = findWikilinks(app, text);
+  const matches = findWikilinks(app, text, sourcePath);
   if (matches.length === 0) return false;
 
   const parent = node.parentElement;
@@ -236,22 +346,22 @@ function processTextNode(app: App, node: Text): boolean {
  * Call after MarkdownRenderer.renderMarkdown().
  * Catches wikilinks that remain as raw text after rendering, especially inline code spans.
  */
-export function processFileLinks(app: App, container: HTMLElement): void {
+export function processFileLinks(app: App, container: HTMLElement, sourcePath = ''): void {
   if (!app || !container) return;
 
   // Repair resolved internal links that rendered as empty anchors.
   container.querySelectorAll('a.internal-link').forEach((linkEl) => {
-    repairEmptyInternalLink(app, linkEl as HTMLAnchorElement);
+    repairEmptyInternalLink(app, linkEl as HTMLAnchorElement, sourcePath);
   });
 
   // Wikilinks in inline code aren't rendered by Obsidian's MarkdownRenderer
   container.querySelectorAll('code').forEach((codeEl) => {
-    if (codeEl.parentElement?.tagName === 'PRE') return;
+    if (codeEl.closest('pre, a, .claudian-file-link, .internal-link')) return;
 
     const text = codeEl.textContent;
     if (!text || !text.includes('[[')) return;
 
-    const matches = findWikilinks(app, text);
+    const matches = findWikilinks(app, text, sourcePath);
     if (matches.length === 0) return;
 
     codeEl.textContent = '';
@@ -288,6 +398,33 @@ export function processFileLinks(app: App, container: HTMLElement): void {
   }
 
   for (const textNode of textNodes) {
-    processTextNode(app, textNode);
+    processTextNode(app, textNode, sourcePath);
   }
+}
+
+/**
+ * A GFM table delimiter row containing a pipe, optionally inside blockquotes or list indentation.
+ * Each whitespace run has one owner so a near-miss line backtracks linearly.
+ */
+const TABLE_DELIMITER_ROW = /^(?=[^\n]*\|)[ \t>]*(?:\|[ \t]*)?:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*(?:[ \t]*\|)?[ \t]*$/m;
+
+/** Escapes only the alias separator; Obsidian would show later escaped pipes in a prose alias. */
+function escapeAliasPipe(wikilink: string): string {
+  const pipeIndex = wikilink.indexOf('|');
+  if (pipeIndex < 0 || isBackslashEscaped(wikilink, pipeIndex)) return wikilink;
+  return `${wikilink.slice(0, pipeIndex)}\\${wikilink.slice(pipeIndex)}`;
+}
+
+/**
+ * Call before MarkdownRenderer.render(), after image embeds become HTML.
+ * Obsidian splits table cells on a wikilink's alias pipe; `\|` keeps the link intact.
+ * Outside tables Obsidian renders `[[a\|b]]` like `[[a|b]]`, so links are escaped
+ * message-wide and the table check only skips messages that cannot need it.
+ */
+export function escapeWikilinkPipesForTables(markdown: string): string {
+  if (!markdown.includes('[[') || !TABLE_DELIMITER_ROW.test(markdown)) {
+    return markdown;
+  }
+
+  return transformMarkdownSegments(markdown, { wikilink: escapeAliasPipe });
 }

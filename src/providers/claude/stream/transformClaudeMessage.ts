@@ -16,7 +16,11 @@ import {
   getClaudeModelTierDefinition,
   isClaudeModelTier,
 } from '../modelTiers';
-import { extractClaudeTextContent, isClaudeNoContentPlaceholder } from '../normalization/claudeTextContent';
+import {
+  extractClaudeTextContent,
+  isClaudeNoContentPlaceholder,
+  parseClaudeStopHookFeedback,
+} from '../normalization/claudeTextContent';
 import type {
   ClaudeAsyncSubagentCompletionEvent,
   ClaudeStreamChunk,
@@ -54,16 +58,17 @@ function emitToolResult(parentToolUseId: string | null, fields: ToolResultFields
   return { type: 'subagent_tool_result', subagentId: parentToolUseId, ...fields };
 }
 
-function transformTaskNotification(message: SDKTaskNotificationMessage): ClaudeAsyncSubagentCompletionEvent {
-  // The UI has no distinct "stopped" state: failed and stopped tasks both settle as errors.
-  const status = message.status === 'completed' ? 'completed' : 'error';
+export function transformTaskNotification(message: SDKTaskNotificationMessage): ClaudeAsyncSubagentCompletionEvent {
+  // A stop, including one after a worker restart, did not fail the task.
+  const status = message.status === 'completed' ? 'completed' : message.status === 'stopped' ? 'cancelled' : 'error';
   const summary = message.summary.trim();
   return {
     type: 'async_subagent_completion',
     providerSessionId: message.session_id,
     taskId: message.task_id,
     status,
-    result: summary || (status === 'completed' ? 'Background task completed.' : 'Background task failed.'),
+    // Without a summary, the chat words the outcome in the UI's language.
+    ...(summary ? { result: summary } : {}),
     ...(message.tool_use_id ? { toolUseId: message.tool_use_id } : {}),
   };
 }
@@ -122,7 +127,7 @@ function describeAssistantError(error: SDKAssistantMessageError): string {
  */
 const AUTHENTICATION_CONFLICT_HINT =
   'If the same CLI works with a subscription separately, an inherited ANTHROPIC_API_KEY or '
-  + 'ANTHROPIC_AUTH_TOKEN may be interfering. In Settings → Providers → Claude → Custom variables '
+  + 'ANTHROPIC_AUTH_TOKEN may be interfering. In Settings → Claudian → Providers → Claude Code → Environment → Custom variables '
   + '(Claude only), add an empty assignment only for the conflicting credential you intend to disable, '
   + 'such as ANTHROPIC_API_KEY= or ANTHROPIC_AUTH_TOKEN=.';
 
@@ -599,6 +604,12 @@ export function* transformSDKMessage(
       const toolResultBlocks = Array.isArray(content)
         ? content.filter(block => block.type === 'tool_result')
         : [];
+      const stopHookFeedback = parentToolUseId === null && message.isSynthetic === true
+        ? parseClaudeStopHookFeedback(content) : null;
+      if (stopHookFeedback !== null) {
+        yield { type: 'stop_hook', content: stopHookFeedback };
+        break;
+      }
       const toolUseResult: unknown = message.tool_use_result ?? undefined;
       // A subagent frame's structured output belongs to its own tool_result block; only a frame
       // without one reports that output against the spawning tool call.

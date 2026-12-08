@@ -1,13 +1,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { Setting } from 'obsidian';
-
 import { normalizeConfiguredCLIPath } from '@/core/process/cliPath';
-import { probeCLIInstallation } from '@/core/providers/cli/CLIInstallationProbe';
-import { getRuntimeEnvironmentVariables } from '@/core/providers/providerEnvironment';
+import { resolveExecutionTargetAsync } from '@/core/process/execution-target/ExecutionTargetResolver';
+import { probeTargetCLIInstallation } from '@/core/providers/cli/TargetCLIInstallationProbe';
+import { getRuntimeEnvironmentText } from '@/core/providers/providerEnvironment';
 import { GROK_PROVIDER_ICON } from '@/shared/icons';
+import { AccessibleSetting } from '@/shared/settings/AccessibleSetting';
 import { renderCLIInstallationSetting } from '@/shared/settings/CLIInstallationSetting';
+import { renderExecutionTargetSettings, validateExecutionTargetCLIPath } from '@/shared/settings/ExecutionTargetSettings';
 
 import { ProviderSettingsCoordinator } from '../../../core/providers/ProviderSettingsCoordinator';
 import { ProviderWorkspaceRegistry } from '../../../core/providers/ProviderWorkspaceRegistry';
@@ -24,12 +25,24 @@ import {
 } from '../../../shared/settings/ProviderModelEnablementWarning';
 import { renderProviderModelsSection } from '../../../shared/settings/ProviderModelsSection';
 import type { GrokWorkspaceServices } from '../app/GrokWorkspaceServices';
+import { resolveGrokWSLCLIPath } from '../runtime/grokCLIReference';
+import { buildGrokRuntimeEnv } from '../runtime/GrokRuntimeEnvironment';
+import { getGrokWSLForwardedEnvironment } from '../runtime/grokWSLEnvironment';
 import {
   getGrokProviderSettings,
   updateGrokProviderSettings
 } from '../settings';
 
 const GROK_PROVIDER_ID = 'grok' as const;
+// xAI's update from the legacy Grok CLI, on every platform.
+const GROK_UNIFIED_UPDATE = 'grok update --channel unified';
+const GROK_UNIFIED_GUIDE = 'https://docs.grok.com/build/whats-new';
+
+/** Where Grok's installers put the CLI; WSL launches resolve the bare name in the distro. */
+function getGrokCLIPathPlaceholder(installationMethod: string): string {
+  if (process.platform !== 'win32') return '~/.grok/bin/grok';
+  return installationMethod === 'wsl' ? 'grok' : 'C:\\Users\\you\\.grok\\bin\\grok.exe';
+}
 
 export const grokSettingsTabRenderer: ProviderSettingsTabRenderer = {
   render(container, context) {
@@ -83,21 +96,47 @@ export const grokSettingsTabRenderer: ProviderSettingsTabRenderer = {
       providerName: 'Grok Build',
     });
 
-    renderCLIInstallationSetting({
+    let details: HTMLElement | undefined;
+    const cliPathControl = renderCLIInstallationSetting({
       cliName: 'Grok Build',
       icon: GROK_PROVIDER_ICON,
       inspect: async () => {
         const settings = context.plugin.settings as unknown as Record<string, unknown>;
         const config = getGrokProviderSettings(settings);
-        return probeCLIInstallation({
-          path: await context.plugin.getResolvedProviderCliPath('grok'),
+        const hostCwd = context.plugin.workingDirectory ?? process.cwd();
+        const target = await resolveExecutionTargetAsync({ settings: config, hostVaultPath: hostCwd });
+        const command = target.method === 'wsl' ? resolveGrokWSLCLIPath(config) : await context.plugin.getResolvedProviderCliPath('grok');
+        const environmentText = getRuntimeEnvironmentText(settings, 'grok');
+        const env = Object.fromEntries(Object.entries(buildGrokRuntimeEnv(environmentText, command ?? '', target)).filter((entry): entry is [string, string] => entry[1] !== undefined));
+        const installation = await probeTargetCLIInstallation({
+          target, hostCwd, command,
+          forwardEnvironment: getGrokWSLForwardedEnvironment(env, environmentText),
           configuredPath: config.cliPathsByHost[hostnameKey] || config.cliPath,
           args: ['--version'],
-          env: { ...process.env, ...getRuntimeEnvironmentVariables(settings, 'grok') },
+          env,
         });
+        // Fresh: a CLI just updated in place keeps its path.
+        const build = installation.path ? await workspace.cliBuild.detect({ fresh: true }) : null;
+        if (details) {
+          details.replaceChildren();
+          // Its margins would leave a gap when empty.
+          details.hidden = build !== 'legacy';
+        }
+        if (build === 'legacy' && details) {
+          const notice = details.createEl('p', { cls: 'setting-item-description', text: `${t('settings.grok.switchToUnified')} ` });
+          notice.createEl('code', { text: GROK_UNIFIED_UPDATE });
+          notice.append(' ');
+          notice.createEl('a', { text: t('settings.grok.switchGuide'), attr: { href: GROK_UNIFIED_GUIDE } });
+        }
+        return installation;
       },
       container: installationContainer,
       enablement,
+      // Grok 1.x support ends once its overlap with the unified build does.
+      renderDetails: container => {
+        details = container;
+        details.hidden = true;
+      },
       getValue: () => {
         const current = getGrokProviderSettings(settingsBag);
         return current.cliPathsByHost[hostnameKey] ?? current.cliPath ?? '';
@@ -125,13 +164,29 @@ export const grokSettingsTabRenderer: ProviderSettingsTabRenderer = {
         );
         modelWarning.context.notifyProviderModelOptionsChanged(GROK_PROVIDER_ID);
       },
-      placeholder: process.platform === 'win32'
-        ? 'C:\\Users\\you\\AppData\\Roaming\\npm\\grok.cmd'
-        : '/usr/local/bin/grok',
-      validate: validateCLIPath,
+      placeholder: getGrokCLIPathPlaceholder(getGrokProviderSettings(settingsBag).installationMethod),
+      validate: value => process.platform === 'win32' && getGrokProviderSettings(settingsBag).installationMethod === 'wsl'
+        ? validateExecutionTargetCLIPath(value, getGrokProviderSettings(settingsBag)) : validateCLIPath(value),
     });
 
-    new Setting(container).setName('Models').setHeading();
+    renderExecutionTargetSettings({
+      container, providerName: 'Grok Build',
+      getValue: () => getGrokProviderSettings(settingsBag),
+      onChange: async updates => {
+        await context.plugin.applyProviderRuntimeSettings(
+          [GROK_PROVIDER_ID],
+          settings => { updateGrokProviderSettings(settings, updates); },
+          () => workspace.cliResolver.reset(),
+        );
+      },
+      onRefresh: () => {
+        cliPathControl.setPlaceholder(getGrokCLIPathPlaceholder(getGrokProviderSettings(settingsBag).installationMethod));
+        cliPathControl.revalidate();
+        void cliPathControl.refresh();
+      },
+    });
+
+    new AccessibleSetting(container).setName('Models').setHeading();
     const modelPicker = renderProviderModelsSection(container, 'grok', 'Grok Build', workspace.modelCatalog!, () => modelWarning.refresh());
 
     renderEnvironmentSettingsSection({
@@ -141,7 +196,6 @@ export const grokSettingsTabRenderer: ProviderSettingsTabRenderer = {
       name: t('settings.grok.environment.name'),
       placeholder: 'GROK_HOME=/path/to/grok-home\nGROK_DEFAULT_MODEL=grok-code-fast-1',
       plugin: context.plugin,
-      renderCustomContextLimits: target => context.renderCustomContextLimits(target, GROK_PROVIDER_ID),
       scope: 'provider:grok',
     });
     return modelPicker;

@@ -5,7 +5,7 @@
  * Supports 10 locales with English as the default fallback.
  */
 
-import * as en from './locales/en.json';
+import type * as en from './locales/en.json';
 import type { Locale, TranslationKey } from './types';
 
 type TranslationDictionary = typeof en;
@@ -23,12 +23,14 @@ const AVAILABLE_LOCALES: readonly Locale[] = [
   'pt',
 ];
 
-const translations: Partial<Record<Locale, TranslationDictionary>> = { en };
+/** Dictionaries decode on first use, so a complete non-English locale never decodes English. */
+const translations: Partial<Record<Locale, TranslationDictionary>> = {};
 
 function loadTranslation(locale: Locale): TranslationDictionary | undefined {
   switch (locale) {
     case 'en':
-      return en;
+      // eslint-disable-next-line @typescript-eslint/no-require-imports -- Keep bundled locale initialization lazy.
+      return require('./locales/en.json') as TranslationDictionary;
     case 'zh-CN':
       // eslint-disable-next-line @typescript-eslint/no-require-imports -- Keep bundled locale initialization lazy.
       return require('./locales/zh-CN.json') as TranslationDictionary;
@@ -68,61 +70,28 @@ let currentLocale: Locale = DEFAULT_LOCALE;
  * Get a translation by key with optional parameters
  */
 export function t(key: TranslationKey, params?: Record<string, string | number>): string {
-  const dict = translations[currentLocale] ?? en;
-
-  const keys = key.split('.');
-  let value: unknown = dict;
-
-  for (const k of keys) {
-    if (value && typeof value === 'object' && k in value) {
-      value = (value as Record<string, unknown>)[k];
-    } else {
-      if (currentLocale !== DEFAULT_LOCALE) {
-        return tFallback(key, params);
-      }
-      return key;
-    }
-  }
-
-  if (typeof value !== 'string') {
-    return key;
-  }
-
-  if (params) {
-    return value.replace(/\{(\w+)\}/g, (match: string, param: string): string => {
-      const replacement = params[param];
-      return replacement !== undefined ? `${replacement}` : match;
-    });
-  }
-
-  return value;
+  let value = lookupTranslation(getTranslation(currentLocale), key);
+  if (value === undefined && currentLocale !== DEFAULT_LOCALE) value = lookupTranslation(getTranslation(DEFAULT_LOCALE), key);
+  if (typeof value !== 'string') return key;
+  if (!params) return value;
+  return value.replace(/\{(\w+)\}/g, (match: string, param: string): string => {
+    const replacement = params[param];
+    return replacement !== undefined ? `${replacement}` : match;
+  });
 }
 
-function tFallback(key: TranslationKey, params?: Record<string, string | number>): string {
-  const dict = en;
-  const keys = key.split('.');
-  let value: unknown = dict;
+function getTranslation(locale: Locale): TranslationDictionary | undefined {
+  return translations[locale] ??= loadTranslation(locale);
+}
 
-  for (const k of keys) {
-    if (value && typeof value === 'object' && k in value) {
-      value = (value as Record<string, unknown>)[k];
-    } else {
-      return key;
-    }
+/** Undefined means a missing path; null means a present non-string entry. */
+function lookupTranslation(dictionary: TranslationDictionary | undefined, key: TranslationKey): string | null | undefined {
+  let value: unknown = dictionary;
+  for (const segment of key.split('.')) {
+    if (!value || typeof value !== 'object' || !(segment in value)) return undefined;
+    value = (value as Record<string, unknown>)[segment];
   }
-
-  if (typeof value !== 'string') {
-    return key;
-  }
-
-  if (params) {
-    return value.replace(/\{(\w+)\}/g, (match: string, param: string): string => {
-      const replacement = params[param];
-      return replacement !== undefined ? `${replacement}` : match;
-    });
-  }
-
-  return value;
+  return typeof value === 'string' ? value : null;
 }
 
 /**
@@ -130,11 +99,12 @@ function tFallback(key: TranslationKey, params?: Record<string, string | number>
  * @returns true if locale was set successfully, false if locale is invalid
  */
 export function setLocale(locale: Locale): boolean {
-  const translation = translations[locale] ?? loadTranslation(locale);
-  if (!translation) {
+  if (!AVAILABLE_LOCALES.includes(locale)) {
     return false;
   }
-  translations[locale] = translation;
+  if (!getTranslation(locale)) {
+    return false;
+  }
   currentLocale = locale;
   return true;
 }
@@ -162,5 +132,5 @@ export function getLocaleDisplayName(locale: Locale): string {
     'ru': 'Русский',
     'pt': 'Português',
   };
-  return names[locale] || locale;
+  return (Object.hasOwn(names, locale) ? names[locale] : undefined) || locale;
 }

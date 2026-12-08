@@ -21,6 +21,8 @@ export const DEFAULT_CLAUDIAN_SETTINGS: ClaudianSettings = {
   enableAutoTitleGeneration: true,
   titleGenerationLocale: '',
   titleGenerationModel: '',
+  showTabTitlesByDefault: true,
+  chatFontScale: 100,
 
   excludedTags: [],
   mediaFolder: '',
@@ -28,7 +30,6 @@ export const DEFAULT_CLAUDIAN_SETTINGS: ClaudianSettings = {
 
   sharedEnvironmentVariables: '',
   envSnippets: [],
-  customContextLimits: {},
 
   keyboardNavigation: {
     scrollUpKey: 'w',
@@ -43,15 +44,16 @@ export const DEFAULT_CLAUDIAN_SETTINGS: ClaudianSettings = {
 
   settingsProvider: 'claude',
   lastSelectedChatModel: null,
+  inlineEditModel: null,
   savedProviderModel: {},
   savedProviderEffort: {},
   savedProviderServiceTier: {},
   savedProviderPermissionMode: {},
-  pendingProviderSessionInvalidations: {},
 
   enableAutoScroll: true,
-  showMessageTimestamps: false,
+  enableFlavorTexts: true,
   deferMathRenderingDuringStreaming: true,
+  pluginRenderedFenceLanguages: [],
   expandFileEditsByDefault: false,
   chatViewPlacement: 'right-sidebar',
   enableZenMode: true,
@@ -59,6 +61,7 @@ export const DEFAULT_CLAUDIAN_SETTINGS: ClaudianSettings = {
   enableDualPane: true,
   dualPaneSide: 'right',
   restoreTabsOnStartup: true,
+  allowPluginAPIActions: false,
   skillsSynced: false,
   sessionManagerOrganization: 'list',
   sessionManagerSort: 'last-updated',

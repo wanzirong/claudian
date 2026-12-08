@@ -1,10 +1,12 @@
 import type { SlashCommand } from '../types';
 import type { ProviderId } from '../types/provider';
+import type { ProviderBackgroundTask } from './ProviderBackgroundTask';
 import type {
   ProviderExecutionEvent,
   ProviderSessionEvent,
 } from './ProviderExecutionEvent';
 import type { ProviderExecutionRequest } from './ProviderExecutionRequest';
+import type { ProviderActionSummary, ProviderApprovalDecisionOption } from './ProviderInteractionPort';
 import type {
   ProviderSessionSnapshot,
   ProviderSessionStatus,
@@ -43,11 +45,22 @@ export interface ProviderExecutionSession {
   getStatus(): ProviderSessionStatus;
   /** Native work that outlives a requested turn prevents idle session release. */
   hasBackgroundWork?(): boolean;
+  /** Native work that dies with the session, such as a background shell, prevents idle release without making the conversation busy. */
+  blocksIdleRelease?(): boolean;
+  /** Recent denied actions eligible for an explicit user-approved retry in this session. */
+  getReviewDenials?(): readonly (ProviderApprovalDecisionOption & { readonly action: ProviderActionSummary; approve(): Promise<boolean> })[];
   /**
    * Current native query commands; undefined means no authoritative snapshot is available.
    * Reading never starts provider work. Implementations emit commands_changed when it changes or clears.
    */
   getCommandSnapshot?(): readonly SlashCommand[] | undefined;
+  /**
+   * Live native background tasks (agents, shells, monitors, workflows) of this session's process.
+   * Reading never starts provider work. Implementations emit background_tasks_changed when it changes or clears.
+   */
+  getBackgroundTasks?(): readonly ProviderBackgroundTask[];
+  /** Asks the provider to stop one live background task; the task leaves the live set when the provider reports it ended. */
+  stopBackgroundTask?(taskId: string): Promise<void>;
   onEvent(listener: (event: ProviderSessionEvent) => void): () => void;
   dispose(): Promise<void>;
 }

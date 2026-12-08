@@ -1,36 +1,42 @@
-/** @jest-environment jsdom */
+/** @vitest-environment jsdom */
 import '@/providers';
 
+import { axe } from '@test/helpers/accessibility';
 import { holdResponse } from '@test/helpers/ConversationPorts';
-import { createHarness, releaseSideChatHarnesses } from '@test/helpers/features/chat/SideChatDOMHarness';
+import { createChatFeatureHost } from '@test/helpers/features/chat/ChatFeatureHostFixture';
+import { createSessionRuntimePool } from '@test/helpers/features/chat/SessionRuntimePoolHarness';
+import { createHarness, releaseSideChatHarnesses, type SideChatDOMHarness } from '@test/helpers/features/chat/SideChatDOMHarness';
 import { fireEvent, within } from '@testing-library/dom';
-import { axe } from 'jest-axe';
 import { App, Component, TFile } from 'obsidian';
 
 import { ProviderRegistry } from '@/core/providers/ProviderRegistry';
-import type { Conversation, UsageInfo } from '@/core/types';
+import { ProviderWorkspaceRegistry } from '@/core/providers/ProviderWorkspaceRegistry';
+import type { Conversation, ImageAttachment, UsageInfo } from '@/core/types';
 import type { ChatFeatureHost } from '@/features/chat/ChatFeatureHost';
+import { renderQueueStrip } from '@/features/chat/composer/QueueStrip';
 import { destroyTab } from '@/features/chat/tabs/TabLifecycle';
 import { createTabRuntime } from '@/features/chat/tabs/TabRuntimeFactory';
 import type { AssembledTabRuntime } from '@/features/chat/tabs/types';
+import { setLocale, t } from '@/i18n/i18n';
 import { VaultMentionDataProvider } from '@/shared/mention/VaultMentionDataProvider';
 
-const originalResizeObserver = globalThis.ResizeObserver;
-beforeEach(() => {
-  globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
-});
 afterEach(async () => {
-  globalThis.ResizeObserver = originalResizeObserver;
-  jest.restoreAllMocks();
+  vi.restoreAllMocks();
   await releaseSideChatHarnesses();
+  // Each tab gets a fresh host; a real provider handoff initializes the workspace for that host.
+  await ProviderWorkspaceRegistry.disposeInitialized();
 });
 
 const note = Object.assign(new TFile(), {
   path: 'Notes/Plan.md', name: 'Plan.md', basename: 'Plan', extension: 'md',
 });
 
-async function createTab(linkedContentPath?: string): Promise<AssembledTabRuntime> {
-  const harness = createHarness();
+let backend: SideChatDOMHarness['backend'];
+let host: ChatFeatureHost;
+
+async function createTab(linkedContentPath?: string, options: { steerable?: boolean } = {}): Promise<AssembledTabRuntime> {
+  const harness = await createHarness(options);
+  backend = harness.backend;
   const app = new App();
   Object.assign(app.vault.adapter, { basePath: '/vault' });
   Object.assign(app.vault, {
@@ -43,8 +49,14 @@ async function createTab(linkedContentPath?: string): Promise<AssembledTabRuntim
     sessionId: 'main-session', messages: harness.tab.state.messages,
     ...(linkedContentPath ? { linkedContentPath } : {}),
   } as Conversation;
-  const plugin = {
-    ...(harness.plugin as ChatFeatureHost),
+  const pool = createSessionRuntimePool(() => plugin);
+  const plugin: ChatFeatureHost = await createChatFeatureHost({
+    executionPersistence: {
+      registerExecutionBinding() {}, releaseExecutionBinding() {},
+      assertConversationExecutionAuthority: async () => undefined,
+      persistExecutionSnapshot: async () => true, recordConversationActivity: async () => undefined,
+    },
+    providerHost: harness.plugin.providerHost, bindSessionTools: harness.plugin.bindSessionTools, projects: harness.plugin.projects, sessionRuntimes: pool,
     app,
     getCommittedSettings: () => plugin.settings,
     settings: {
@@ -54,9 +66,11 @@ async function createTab(linkedContentPath?: string): Promise<AssembledTabRuntim
     },
     getActiveEnvironmentVariables: () => '',
     getConversationSummary: () => conversation,
-    getConversationSync: () => conversation,
-    getConversationList: () => [conversation],
-  } as unknown as ChatFeatureHost;
+    getConversationMetadata: () => conversation,
+    getConversationById: async () => conversation,
+    getConversationList: () => [{ ...conversation, messageCount: conversation.messages.length, preview: '' }],
+  });
+  host = plugin;
   const tab = await createTabRuntime({
     plugin,
     component: Object.assign(new Component(), { registerDomEvent: () => undefined, registerEvent: () => undefined }) as never,
@@ -64,6 +78,7 @@ async function createTab(linkedContentPath?: string): Promise<AssembledTabRuntim
     conversation,
     getProviderCatalogConfig: () => null,
     isRuntimeLive: () => true,
+    openConversation: async () => {}, startNewConversation: async () => {},
     mentionDataProvider: new VaultMentionDataProvider(app),
   });
   tab.state.messages = conversation.messages;
@@ -82,16 +97,20 @@ const usage = (percentage: number): UsageInfo => ({
   contextTokens: percentage * 2000, contextWindow: 200000, percentage,
 });
 
-it('attaches a queued follow-up to the top of the input box, under the tab bar', async () => {
+it('attaches localized queued follow-ups above the input and preserves composer actions', async () => {
   const tab = await createTab();
+  let sending: Promise<void> | undefined;
   try {
     const box = within(tab.dom.inputWrapper);
     expect(box.queryByRole('button', { name: 'Discard queued message' })).toBeNull();
 
-    jest.spyOn(ProviderRegistry, 'getCapabilities').mockReturnValue({
+    vi.spyOn(ProviderRegistry, 'getCapabilities').mockReturnValue({
       ...ProviderRegistry.getCapabilities('claude'), supportsTurnSteer: true,
     });
-    const releaseTurn = holdResponse(tab.session.turns);
+    // A real provider handoff gives the coordinator the active execution that admits steering.
+    const handoff = backend.nextRequest(() => true);
+    sending = tab.controllers.inputController.sendMessage({ content: 'draft the plan' });
+    await handoff;
     tab.controllers.inputController.queue.enqueue({
       content: 'also add a created date', turnRequest: { text: 'also add a created date' },
     });
@@ -103,20 +122,159 @@ it('attaches a queued follow-up to the top of the input box, under the tab bar',
     expect(strip.classList.contains('claudian-hidden')).toBe(false);
     expect(within(strip).getByText('Queued')).toBeDefined();
     expect(within(strip).getByText('also add a created date')).toBeDefined();
-    expect(box.getByRole('button', { name: 'Steer Now' })).toBeDefined();
+    expect(box.getByRole('button', { name: 'Steer Now' }).getAttribute('aria-keyshortcuts')).toBe('Meta+Enter');
+    expect(box.getByRole('button', { name: 'Steer Now' }).title).toBe('Shortcut: ⌘↵');
     expect(box.getByRole('button', { name: 'Discard queued message' })).toBeDefined();
     expect(await axe(strip)).toHaveNoViolations();
+    await host.mutateSettings(settings => { settings.requireCommandOrControlEnterToSend = true; });
+    tab.controllers.inputController.queue.updateIndicator();
+    expect(box.getByRole('button', { name: 'Steer Now' }).getAttribute('aria-keyshortcuts')).toBe('Meta+Shift+Enter');
+    expect(box.getByRole('button', { name: 'Steer Now' }).title).toBe('Shortcut: ⇧⌘↵');
+    await host.mutateSettings(settings => { settings.requireCommandOrControlEnterToSend = false; });
 
     fireEvent.click(box.getByRole('button', { name: 'Edit queued message' }));
     expect(tab.state.queuedMessage).toBeNull();
     expect(strip.classList.contains('claudian-hidden')).toBe(true);
     expect(box.queryByRole('button', { name: 'Edit queued message' })).toBeNull();
     expect(tab.dom.inputEl.value).toBe('also add a created date');
-    await releaseTurn();
+
+    tab.controllers.drafts.consume('main');
+    const englishQueued = t('chat.queue.queued');
+    setLocale('zh-CN');
+    expect(t('chat.queue.queued')).not.toBe(englishQueued);
+    const image: ImageAttachment = {
+      id: 'image', name: 'image.png', mediaType: 'image/png', data: 'aGVsbG8=', size: 5, source: 'paste',
+    };
+    const content = 'User [images] stays literal';
+    tab.controllers.inputController.queue.enqueue({
+      content, turnRequest: { text: content, images: [image] },
+    });
+    const queue = within(strip);
+    expect(queue.getByText(t('chat.queue.queued'))).toBeDefined();
+    expect(queue.getByText(`${content} ${t('chat.queue.images')}`)).toBeDefined();
+    expect(queue.getByRole('button', { name: t('chat.queue.steerNow') })).toBeDefined();
+    expect(queue.getByRole('button', { name: t('chat.queue.discard') })).toBeDefined();
+    expect(await axe(strip)).toHaveNoViolations();
+
+    fireEvent.click(queue.getByRole('button', { name: t('chat.queue.edit') }));
+    expect(tab.state.queuedMessage).toBeNull();
+    expect(strip.classList.contains('claudian-hidden')).toBe(true);
+    expect(queue.queryByRole('button', { name: t('chat.queue.edit') })).toBeNull();
+    expect(tab.dom.inputEl.value).toBe(content);
+    expect(tab.controllers.drafts.capture('main').images).toEqual([image]);
+
+    const longContent = '[images] 1234567890123456789012345678901234567890';
+    tab.controllers.inputController.queue.enqueue({
+      content: longContent, turnRequest: { text: longContent, images: [image] },
+    });
+    expect(queue.getByText(`[images] 1234567890123456789012345678901... ${t('chat.queue.images')}`)).toBeDefined();
+    fireEvent.click(queue.getByRole('button', { name: t('chat.queue.discard') }));
+    expect(tab.state.queuedMessage).toBeNull();
+    expect(strip.classList.contains('claudian-hidden')).toBe(true);
+    expect(backend.latest.getStatus()).toBe('executing');
+    expect(backend.latest.cancelCalls).toBe(0);
   } finally {
-    await destroyTab(tab);
+    setLocale('en');
+    try {
+      tab.controllers.inputController.queue.clear();
+      backend.latest.complete();
+      await sending;
+    } finally {
+      await destroyTab(tab);
+    }
   }
 });
+
+it.each([
+  [false, { key: 'Enter', metaKey: true }, 'steers'],
+  [false, { key: 'Enter' }, 'queues'],
+  [true, { key: 'Enter', metaKey: true, shiftKey: true }, 'steers'],
+  [true, { key: 'Enter', metaKey: true }, 'queues'],
+] as const)('with required modifier=%s, composer keydown %o %s while a turn runs', async (required, init, outcome) => {
+  const tab = await createTab(undefined, { steerable: true });
+  let sending: Promise<void> | undefined;
+  try {
+    vi.spyOn(ProviderRegistry, 'getCapabilities').mockReturnValue({
+      ...ProviderRegistry.getCapabilities('claude'), supportsTurnSteer: true,
+    });
+    const handoff = backend.nextRequest(() => true);
+    sending = tab.controllers.inputController.sendMessage({ content: 'draft the plan' });
+    await handoff;
+    await host.mutateSettings(settings => { settings.requireCommandOrControlEnterToSend = required; });
+    const steered = backend.latestSteerable.nextSteer();
+    tab.dom.inputEl.focus();
+    tab.controllers.drafts.restore('main', { content: 'use a table instead', images: [] });
+    const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+
+    tab.dom.inputEl.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(tab.dom.inputEl.value).toBe('');
+    const steeredInput = outcome === 'steers' ? (await steered).input : null;
+    expect({
+      steeredInput, queued: tab.state.queuedMessage?.content ?? null, steers: backend.latestSteerable.steerRequests.length,
+    }).toEqual(outcome === 'steers'
+      ? { steeredInput: [{ type: 'text', text: 'use a table instead' }], queued: null, steers: 1 }
+      : { steeredInput: null, queued: 'use a table instead', steers: 0 });
+  } finally {
+    await host.mutateSettings(settings => { settings.requireCommandOrControlEnterToSend = false; });
+    try {
+      tab.controllers.inputController.queue.clear();
+      backend.latest.complete();
+      await sending;
+    } finally {
+      await destroyTab(tab);
+    }
+  }
+});
+
+it.each(['zh-CN', 'en'] as const)('renders the %s steering label without queued actions', locale => {
+  const strip = document.body.appendChild(document.createElement('div'));
+  try {
+    setLocale('en');
+    const englishLabel = t('chat.queue.steering');
+    setLocale(locale);
+    const label = t('chat.queue.steering');
+    expect(label !== englishLabel).toBe(locale !== 'en');
+    renderQueueStrip(strip, {
+      kind: 'steering', message: { content: 'User [images] stays literal', turnRequest: { text: 'follow-up' } },
+    }, { steer() {}, edit() {}, discard() {} });
+    expect(within(strip).getByText(label)).toBeDefined();
+    expect(within(strip).getByText('User [images] stays literal')).toBeDefined();
+    expect(within(strip).queryAllByRole('button')).toHaveLength(0);
+  } finally {
+    setLocale('en');
+    strip.remove();
+  }
+});
+
+it.each(['Edit queued message', 'Discard queued message'])(
+  'keeps the focused %s action usable when the queue refreshes', async label => {
+    const tab = await createTab();
+    const release = holdResponse(tab.session.runtime.turns);
+    try {
+      const queue = tab.controllers.inputController.queue;
+      queue.enqueue({ content: 'First follow-up', turnRequest: { text: 'First follow-up' } });
+      const strip = within(tab.dom.queueIndicatorEl);
+      tab.dom.inputEl.focus();
+      queue.updateIndicator();
+      expect(tab.dom.inputEl.contains(document.activeElement)).toBe(true);
+      strip.getByRole('button', { name: label }).focus();
+      queue.enqueue({ content: 'Second follow-up', turnRequest: { text: 'Second follow-up' } });
+      const updated = strip.getByRole('button', { name: label });
+      expect(document.activeElement).toBe(updated);
+      expect(strip.getByText('First follow-up Second follow-up')).toBeDefined();
+      expect(await axe(tab.dom.queueIndicatorEl)).toHaveNoViolations();
+      fireEvent.click(updated);
+      expect(queue.message).toBeNull();
+      expect(tab.dom.inputEl.value).toBe(label === 'Edit queued message' ? 'First follow-up\n\nSecond follow-up' : '');
+    } finally {
+      tab.controllers.inputController.queue.clear();
+      await release();
+      await destroyTab(tab);
+    }
+  },
+);
 
 it('shows the linked note in an info row under the input box', async () => {
   const tab = await createTab(note.path);

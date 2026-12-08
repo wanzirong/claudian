@@ -41,7 +41,7 @@ function getModelRecoverySource(
   conversation: Conversation,
 ): ConversationModelRecoverySource | null {
   if (conversation.modelRecoverySource) {
-    return cloneModelRecoverySource(conversation.modelRecoverySource);
+    return conversation.modelRecoverySource;
   }
   if (
     conversation.sessionId === null
@@ -68,9 +68,7 @@ function applyModelRecoverySource(
   return {
     ...conversation,
     sessionId: source.sessionId,
-    providerState: source.providerState
-      ? { ...source.providerState }
-      : undefined,
+    providerState: source.providerState,
     resumeAtMessageId: source.resumeAtMessageId,
   };
 }
@@ -82,6 +80,8 @@ function applyModelRecoverySource(
  */
 export class ConversationModelRecovery {
   private readonly recoveryPromises = new Map<string, Promise<HistoricalModelRecoveryResult>>();
+  /** Settled recoveries that found no model; only an unowned read lets them be retried. */
+  private readonly unresolvedRecoveries = new WeakSet<Promise<HistoricalModelRecoveryResult>>();
   private readonly recoverySources = new Map<string, Conversation>();
   private readonly selectedModelMutationVersions = new WeakMap<Conversation, number>();
 
@@ -99,6 +99,15 @@ export class ConversationModelRecovery {
   forget(id: string): void {
     this.recoveryPromises.delete(id);
     this.recoverySources.delete(id);
+  }
+
+  /**
+   * Lets a later reader retry a recovery that found no model, such as one made while native history was unavailable;
+   * the recovery source stays registered.
+   */
+  forgetUnresolved(id: string): void {
+    const recovery = this.recoveryPromises.get(id);
+    if (recovery && this.unresolvedRecoveries.has(recovery)) this.recoveryPromises.delete(id);
   }
 
   hasPendingRecovery(id: string): boolean {
@@ -120,7 +129,7 @@ export class ConversationModelRecovery {
         ?? getModelRecoverySource(target);
       if (!recoverySource) continue;
 
-      target.modelRecoverySource ??= cloneModelRecoverySource(recoverySource);
+      target.modelRecoverySource ??= recoverySource;
       this.recoverySources.set(
         source.id,
         applyModelRecoverySource(source, recoverySource),
@@ -261,9 +270,7 @@ export class ConversationModelRecovery {
       if (!this.fence.canAdopt(conversation.id)) {
         return false;
       }
-      await this.fence.writeMetadata(snapshot, {
-        preserveProviderState: true,
-      });
+      await this.fence.writeMetadata(snapshot);
       return true;
     });
     if (didPersist && !this.fence.getRecord(conversation.id)) {
@@ -281,12 +288,9 @@ export class ConversationModelRecovery {
     const existing = this.recoveryPromises.get(conversation.id);
     if (existing) return existing;
 
-    const persistedRecoverySource = conversation.modelRecoverySource
-      ? cloneModelRecoverySource(conversation.modelRecoverySource)
-      : null;
     const recoverySource = this.recoverySources.get(conversation.id)
-      ?? (persistedRecoverySource
-        ? applyModelRecoverySource(conversation, persistedRecoverySource)
+      ?? (conversation.modelRecoverySource
+        ? applyModelRecoverySource(conversation, conversation.modelRecoverySource)
         : conversation);
     let recoverModelSelection: HistoricalModelRecovery | undefined;
     try {
@@ -311,6 +315,7 @@ export class ConversationModelRecovery {
       recoverySource,
     );
     this.recoveryPromises.set(conversation.id, recovery);
+    void recovery.then(result => { if (result === 'unresolved') this.unresolvedRecoveries.add(recovery); });
     return recovery;
   }
 
@@ -383,8 +388,7 @@ export class ConversationModelRecovery {
     return this.fence.enqueuePersistence(conversation.id, async () => {
       if (
         this.#getSelectedModelMutationVersion(conversation) !== selectedModelMutationVersion
-        || !await this.fence.canWrite(conversation)
-        || this.#getSelectedModelMutationVersion(conversation) !== selectedModelMutationVersion
+        || !this.fence.canWrite(conversation)
         || conversation.selectedModel !== previousSelectedModel
       ) {
         return false;
@@ -394,9 +398,7 @@ export class ConversationModelRecovery {
         selectedModel,
         ...(clearRecoverySource ? { modelRecoverySource: undefined } : {}),
       };
-      await this.fence.writeMetadata(snapshot, {
-        preserveProviderState: !this.fence.isHydrated(conversation.id),
-      });
+      await this.fence.writeMetadata(snapshot);
       if (!this.fence.isRetained(conversation)) return false;
       // Publish inside the same queue slot; a later explicit intent commits next.
       conversation.selectedModel = selectedModel;

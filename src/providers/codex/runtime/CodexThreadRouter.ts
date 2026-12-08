@@ -2,11 +2,11 @@ import type { Thread, ThreadReadResult } from './codexAppServerTypes';
 import type { CodexRPCTransport } from './CodexRPCTransport';
 
 /** `stopping` means a detached owner is still settling native work; the claimant may retry. */
-export type CodexThreadRelinquishResult = 'transferred' | 'stopping' | 'owned';
+export type CodexThreadRelinquishResult = { completedTurnIds: ReadonlySet<string> } | 'stopping' | 'owned';
 
 export interface CodexThreadClient {
   relinquish(threadId: string, receiver: CodexThreadClient): CodexThreadRelinquishResult;
-  adoptChild(thread: Pick<Thread, 'id' | 'status'>, parentId: string): void;
+  adoptChild(thread: Pick<Thread, 'id' | 'status'>, parentId: string, completedTurnIds?: ReadonlySet<string>): void;
   closed(): void;
   notification(method: string, params: unknown): void;
   serverRequest(requestId: string | number, method: string, params: unknown): Promise<unknown>;
@@ -19,6 +19,7 @@ const NOTIFICATIONS = [
   'thread/tokenUsage/updated', 'turn/plan/updated', 'turn/completed', 'error',
   'thread/started', 'thread/status/changed', 'thread/closed', 'turn/started', 'serverRequest/resolved',
   'item/commandExecution/outputDelta', 'item/fileChange/outputDelta', 'item/fileChange/patchUpdated',
+  'item/autoApprovalReview/started', 'item/autoApprovalReview/completed', 'autoApprovalReview/strictReviewRequired', 'guardianWarning',
   'rawResponseItem/completed', 'rawResponse/completed', 'event_msg',
 ];
 const SERVER_REQUESTS = [
@@ -66,9 +67,9 @@ export class CodexThreadRouter {
 
   register(client: CodexThreadClient): void { this.clients.add(client); }
 
-  claim(threadId: string, client: CodexThreadClient): void {
+  claim(threadId: string, client: CodexThreadClient): ReadonlySet<string> | undefined {
     const existing = this.owners.get(threadId);
-    const handoff = existing && existing !== client ? existing.relinquish(threadId, client) : 'transferred';
+    const handoff = existing && existing !== client ? existing.relinquish(threadId, client) : undefined;
     if (handoff === 'stopping') {
       throw new Error('The previous Codex work for this conversation is still stopping. Retry when it finishes.');
     }
@@ -77,6 +78,7 @@ export class CodexThreadRouter {
     for (const child of this.descendants.values()) {
       if (getParentId(child) === threadId && !this.owners.has(child.id)) client.adoptChild(child, threadId);
     }
+    return handoff?.completedTurnIds;
   }
 
   release(client: CodexThreadClient, threadId?: string): void {
@@ -134,6 +136,6 @@ function getThreadId(params: unknown): string | undefined {
 
 function getParentId(thread: Thread): string | undefined {
   const source = thread.source;
-  const subagent = typeof source === 'object' && source ? source.subAgent : undefined;
-  return thread.parentThreadId ?? (typeof subagent === 'object' ? subagent.thread_spawn.parent_thread_id : undefined);
+  const subagent = typeof source === 'object' && source && 'subAgent' in source ? source.subAgent : undefined;
+  return thread.parentThreadId ?? (typeof subagent === 'object' && 'thread_spawn' in subagent ? subagent.thread_spawn.parent_thread_id : undefined);
 }

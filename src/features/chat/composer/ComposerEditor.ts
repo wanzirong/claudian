@@ -1,5 +1,5 @@
 import { defaultKeymap, history, historyKeymap, insertNewline } from '@codemirror/commands';
-import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state';
+import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, type Text, Transaction } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, keymap, placeholder, WidgetType } from '@codemirror/view';
 import { type App, type Component, MarkdownRenderer, setIcon } from 'obsidian';
 
@@ -7,14 +7,19 @@ import type { ProviderCommandKind } from '@/core/providers/commands/ProviderComm
 import { type ComposerSessionMention, findComposerSessionMentions } from '@/features/chat/composer/composerSessionMentions';
 import { findComposerWikilinks } from '@/features/chat/composer/composerWikilinks';
 import { t } from '@/i18n/i18n';
+import { MarkdownRenderScope } from '@/shared/components/MarkdownRenderScope';
 import type { ComposerCommandResolver, ComposerInputElement } from '@/shared/composer-dropdown/types';
 import { registerFileLinkHandler } from '@/utils/fileLink';
-import { filterMarkdownTextTokens } from '@/utils/markdownTextTokens';
+import { createMarkdownTextTokenFilter, type MarkdownTextTokenFilter } from '@/utils/markdownTextTokens';
 
 const refreshLinks = StateEffect.define<null>();
 const programmatic = Annotation.define<boolean>();
+const INPUT_RELATIONSHIP_ATTRIBUTES = ['aria-autocomplete', 'aria-activedescendant', 'aria-controls', 'aria-haspopup'];
 
 class WikilinkWidget extends WidgetType {
+  // CodeMirror can keep a DOM node while replacing its equivalent WidgetType.
+  private static readonly renders = new WeakMap<HTMLElement, MarkdownRenderScope>();
+
   constructor(
     private readonly markdown: string,
     private readonly app: App,
@@ -33,10 +38,21 @@ class WikilinkWidget extends WidgetType {
     const el = ownerWindow.createSpan();
     el.className = 'claudian-composer-wikilink markdown-rendered';
     el.contentEditable = 'false';
-    void MarkdownRenderer.render(this.app, this.markdown, el, '', this.component).then(() => {
+    const scope = this.component.addChild(new MarkdownRenderScope());
+    scope.load();
+    WikilinkWidget.renders.set(el, scope);
+    void MarkdownRenderer.render(this.app, this.markdown, el, '', scope).then(() => {
       if (el.isConnected) view.requestMeasure();
     }).catch(() => { el.textContent = this.markdown; });
     return el;
+  }
+
+  override destroy(dom: HTMLElement): void {
+    const scope = WikilinkWidget.renders.get(dom);
+    if (!scope) return;
+    WikilinkWidget.renders.delete(dom);
+    this.component.removeChild(scope);
+    scope.unload();
   }
 }
 
@@ -90,6 +106,29 @@ interface ComposerCommandToken {
 
 type ComposerToken = ComposerSessionMention | ReturnType<typeof findComposerWikilinks>[number] | ComposerCommandToken;
 
+/** Scans that depend only on the document text, so selection-only and refresh transactions reuse them. */
+interface DocumentTokens {
+  /** CodeMirror documents are immutable; identity marks a text change. */
+  readonly doc: Text;
+  readonly text: string;
+  /** Shares one Markdown parse among every token kind of this text. */
+  readonly filter: MarkdownTextTokenFilter;
+  /** Session mentions, then wikilinks: the resolver-independent tokens, in precedence order. */
+  readonly textTokens: readonly ComposerToken[];
+  readonly commandCandidates: ReadonlyArray<{ index: number; fullMatch: string }>;
+}
+
+function scanDocument(doc: Text): DocumentTokens {
+  const text = doc.toString();
+  const filter = createMarkdownTextTokenFilter(text);
+  return {
+    doc, text, filter,
+    textTokens: [...findComposerSessionMentions(text, filter), ...findComposerWikilinks(text, filter)],
+    commandCandidates: [...text.matchAll(/(?<=^|\s)[^\s\w]\S*(?=\s|$)/g)]
+      .map(match => ({ index: match.index, fullMatch: match[0] })),
+  };
+}
+
 function isChipRange(decorations: DecorationSet, from: number, to: number): boolean {
   let found = false;
   decorations.between(from, to, (start, end) => { found ||= start === from && end === to; });
@@ -101,16 +140,15 @@ function isChipRange(decorations: DecorationSet, from: number, to: number): bool
  * An existing chip stays one when that whitespace is removed, until the token itself changes.
  */
 function findComposerCommands(
-  text: string, resolve: ComposerCommandResolver | null, wasChip: (from: number, to: number) => boolean,
+  document: DocumentTokens, resolve: ComposerCommandResolver | null, wasChip: (from: number, to: number) => boolean,
 ): ComposerCommandToken[] {
   if (!resolve) return [];
-  const tokens = [...text.matchAll(/(?<=^|\s)[^\s\w]\S*(?=\s|$)/g)].flatMap(match => {
-    const end = match.index + match[0].length;
-    if (end === text.length && !wasChip(match.index, end)) return [];
-    const kind = resolve(match[0], match.index === 0);
-    return kind ? [{ index: match.index, fullMatch: match[0], kind }] : [];
-  });
-  return tokens.length ? filterMarkdownTextTokens(text, tokens) : [];
+  return document.filter(document.commandCandidates.flatMap(match => {
+    const end = match.index + match.fullMatch.length;
+    if (end === document.text.length && !wasChip(match.index, end)) return [];
+    const kind = resolve(match.fullMatch, match.index === 0);
+    return kind ? [{ index: match.index, fullMatch: match.fullMatch, kind }] : [];
+  }));
 }
 
 /** Owns the editable Markdown document; wikilink presentation is derived from its text. */
@@ -120,21 +158,25 @@ export class ComposerEditor {
   private view: EditorView | null = null;
   private readonly historyConfig = new Compartment();
   private readonly placeholderConfig = new Compartment();
-  private placeholderText = 'Ask to make changes, @mention files, run /commands';
+  private placeholderText = t('chat.composer.placeholder');
   private ghostText: string | null = null;
   private destroyed = false;
-  private ariaObserver: MutationObserver | null = null;
+  /** The host until the editor mounts, then CodeMirror's content element, which outlives editor teardown. */
+  private textbox: HTMLElement;
   private inputPending = false;
   private linkRevision = 0;
   private commandResolver: ComposerCommandResolver | null = null;
+  private documentTokens: DocumentTokens | null = null;
   private readonly removeFileLinkHandler: () => void;
+  private readonly removeWindowMigrationHandler: () => void;
 
   constructor(parent: HTMLElement, private readonly app: App, private readonly component: Component) {
     const host = parent.createDiv({
       cls: 'claudian-input claudian-composer-editor',
-      attr: { role: 'textbox', 'aria-label': 'Message', 'aria-multiline': 'true', tabindex: '0', dir: 'auto' },
+      attr: { role: 'textbox', 'aria-label': t('chat.composer.message'), 'aria-multiline': 'true', tabindex: '0', dir: 'auto' },
     });
     this.element = host as unknown as ComposerInputElement;
+    this.textbox = host;
     this.removeFileLinkHandler = registerFileLinkHandler(app, host);
     const decorations = StateField.define<DecorationSet>({
       create: state => this.decorate(state, Decoration.none),
@@ -167,7 +209,7 @@ export class ComposerEditor {
         this.placeholderConfig.of(placeholder(this.placeholderText)),
         // CodeMirror turns off native spellcheck and autocorrect, which also disables macOS text replacements.
         EditorView.contentAttributes.of({
-          'aria-label': 'Message', 'aria-multiline': 'true', role: 'textbox', spellcheck: 'true', autocorrect: 'on',
+          'aria-label': t('chat.composer.message'), 'aria-multiline': 'true', role: 'textbox', spellcheck: 'true', autocorrect: 'on',
         }),
         EditorView.contentAttributes.of(view => {
           const description = this.ghostDescription(view.state.doc.length);
@@ -212,6 +254,8 @@ export class ComposerEditor {
         },
       },
     });
+    // CodeMirror owns composition state; `composing` stays false until the composition's first change.
+    this.element.isComposing = () => this.view?.compositionStarted ?? false;
     this.element.setGhostText = text => {
       if (this.ghostText === text) return;
       this.ghostText = text;
@@ -231,8 +275,21 @@ export class ComposerEditor {
       this.refreshLinks();
     };
     this.element.isChipRange = (from, to) => isChipRange(this.state.field(decorations), from, to);
+    this.element.getAccessibleTextbox = () => this.textbox;
+    this.element.isCaretOnEdgeRow = direction => {
+      const view = this.view;
+      if (!view) return null;
+      const caret = view.state.selection.main;
+      const caretRect = view.coordsAtPos(caret.head, caret.assoc < 0 ? -1 : 1);
+      const edgeRect = direction === 'up' ? view.coordsAtPos(0, 1) : view.coordsAtPos(view.state.doc.length, -1);
+      if (!caretRect || !edgeRect || caretRect.bottom <= caretRect.top || edgeRect.bottom <= edgeRect.top) return null;
+      return direction === 'up' ? caretRect.top < edgeRect.bottom : caretRect.bottom > edgeRect.top;
+    };
     host.setAttribute('data-placeholder', this.placeholderText);
     host.addEventListener('focusin', this.onFocusIn);
+    // CodeMirror resolves its root document once; a tab moved to a pop-out keeps the old one, so focus and
+    // selection writes would target the wrong window.
+    this.removeWindowMigrationHandler = host.onWindowMigrated(win => this.view?.setRoot(win.document));
   }
 
   refreshLinks(): void {
@@ -272,7 +329,7 @@ export class ComposerEditor {
   destroy(): void {
     this.destroyed = true;
     this.element.removeEventListener('focusin', this.onFocusIn);
-    this.ariaObserver?.disconnect();
+    this.removeWindowMigrationHandler();
     this.removeFileLinkHandler();
     this.view?.destroy();
     this.view = null;
@@ -290,28 +347,25 @@ export class ComposerEditor {
       this.element.setAttribute('tabindex', '-1');
       this.view = new EditorView({ state: this.state, parent: this.element });
       this.syncHostDescription();
-      const attributes = ['aria-autocomplete', 'aria-expanded', 'aria-activedescendant', 'aria-controls', 'aria-haspopup'];
-      const syncAria = () => {
-        for (const attribute of attributes) {
-          const value = this.element.getAttribute(attribute);
-          if (value === null) this.view?.contentDOM.removeAttribute(attribute);
-          else this.view?.contentDOM.setAttribute(attribute, value);
-        }
-      };
-      syncAria();
-      this.ariaObserver = new this.element.ownerDocument.defaultView!.MutationObserver(syncAria);
-      this.ariaObserver.observe(this.element, { attributes: true, attributeFilter: attributes });
+      // Popups opened before mount keep their relationships on the new textbox.
+      for (const attribute of INPUT_RELATIONSHIP_ATTRIBUTES) {
+        const value = this.element.getAttribute(attribute);
+        this.element.removeAttribute(attribute);
+        if (value !== null) this.view.contentDOM.setAttribute(attribute, value);
+      }
+      this.textbox = this.view.contentDOM;
     }
     this.view.focus();
   };
 
-  private findTokens(text: string, previous: DecorationSet): ComposerToken[] {
+  private findTokens(doc: Text, previous: DecorationSet): ComposerToken[] {
+    if (this.documentTokens?.doc !== doc) this.documentTokens = scanDocument(doc);
+    const document = this.documentTokens;
     const tokens: ComposerToken[] = [];
     const wasChip = (from: number, to: number) => isChipRange(previous, from, to);
     for (const token of [
-      ...findComposerSessionMentions(text),
-      ...findComposerWikilinks(text),
-      ...findComposerCommands(text, this.commandResolver, wasChip),
+      ...document.textTokens,
+      ...findComposerCommands(document, this.commandResolver, wasChip),
     ]) {
       const end = token.index + token.fullMatch.length;
       if (!tokens.some(other => token.index < other.index + other.fullMatch.length && end > other.index)) {
@@ -322,7 +376,7 @@ export class ComposerEditor {
   }
 
   private decorate(state: EditorState, previous: DecorationSet): DecorationSet {
-    const links = this.findTokens(state.doc.toString(), previous).filter(link => {
+    const links = this.findTokens(state.doc, previous).filter(link => {
       const end = link.index + link.fullMatch.length;
       return !state.selection.ranges.some(range =>
         (range.from > link.index && range.from < end) || (range.to > link.index && range.to < end));
